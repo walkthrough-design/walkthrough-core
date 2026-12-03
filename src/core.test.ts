@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import { MAX_PANEL_STATES, MAX_PANEL_STATE_BYTES, applyPanelState } from './interaction';
 import { MAX_SVG_BYTES, MAX_SVG_NODES, MAX_SVG_VALUE } from './svg';
-import { splitSelectors } from './component-css';
+import { DEEP_EVIDENCE_TAG, splitSelectors, type DeepEvidence } from './component-css';
+import { deepEvidenceAt, joinCaptureDocuments, readDeepEvidence, readReplayEvent } from './recording';
 import { MAX_EVENTS, MAX_STRUCTURE_NODES, adjacentStep, buildInteraction, createExport, getControlKey, getReplaySteps, readRecording, readRemix, recordingHash, parseRecording, sanitizeReplayEvents, type CapturedStructure, type ElementEvidence, type PanelEvidence, type Recording, type Remix, type Selection } from './index';
 import { MOTION_TAG, isMotionSample, motionTime, type MotionSample } from './motion';
 import { initialReplayTime, observationReplayTime } from './timeline';
@@ -689,4 +690,56 @@ test('replay keeps a same-document svg href recorded as the page URL plus #id, a
 
 test('selector lists split only at top-level commas', () => {
   expect(splitSelectors('.a, .b:is(.c, .d) > e,[data-x="1,2"] , .f\\,g,::before')).toEqual(['.a', '.b:is(.c, .d) > e', '[data-x="1,2"]', '.f\\,g', '::before']);
+});
+
+describe('deep evidence', () => {
+  const evidence = (rootNodeId: number, at: number, childId = rootNodeId + 1): DeepEvidence => ({
+    version: 1, provenance: 'live-selection', observedAt: '2026-12-03T10:00:00.000Z', at, viewport: { width: 800, height: 600 }, rootNodeId,
+    element: { nodeId: rootNodeId, tag: 'div', selector: 'div.card', label: 'Card', styles: {}, states: [], rect: { x: 0, y: 0, width: 10, height: 10 }, animations: [] },
+    structure: { truncated: false, nodes: [{ nodeId: rootNodeId, parentId: null, tag: 'div', text: '', attributes: {}, styles: {} }, { nodeId: childId, parentId: rootNodeId, tag: 'span', text: '', attributes: {}, styles: {} }] },
+    css: { provenance: 'captured', rules: [{ ruleId: 7, selector: '.card', conditions: [], nodeIds: [rootNodeId, childId], states: [], declarations: { 'background-image': 'url(asset:a1)' } }], keyframes: [], fontFaces: [], properties: [],
+      pseudo: [{ nodeId: childId, pseudo: '::before', content: '""', styles: {} }], customProperties: [], animations: [], sheets: [], omitted: [],
+      refs: [{ ref: 'a1', kind: 'image', source: { nodeId: rootNodeId, ruleId: 7, property: 'background-image' }, urlClass: 'cross-origin' }] },
+  });
+  const tagged = (timestamp: number, payload: unknown) => ({ type: 5, timestamp, data: { tag: DEEP_EVIDENCE_TAG, payload } });
+
+  test('the payload is checked exactly and holds no resource address', () => {
+    expect(readDeepEvidence(evidence(4, 10)).rootNodeId).toBe(4);
+    for (const bad of [
+      { ...evidence(4, 10), candidates: { a1: 'https://x.test/a.png' } },
+      { ...evidence(4, 10), documentId: 'page-chosen' },
+      { ...evidence(4, 10), rootNodeId: 5 },
+      { ...evidence(4, 10), css: { ...evidence(4, 10).css, bytes: 'AAAA' } },
+      { ...evidence(4, 10), css: { ...evidence(4, 10).css, refs: [{ ref: 'a1', kind: 'image', source: {}, urlClass: 'data', url: 'https://x.test/a.png' }] } },
+      { ...evidence(4, 10), css: { ...evidence(4, 10).css, rules: [{ ...evidence(4, 10).css.rules[0]!, declarations: { background: 'url(https://x.test/a.png)' } }] } },
+      { ...evidence(4, 10), css: { ...evidence(4, 10).css, omitted: Array.from({ length: 4000 }, () => ({ kind: 'value', count: 1, reason: 'x'.repeat(80) })) } },
+    ]) expect(() => readReplayEvent(tagged(1, bad))).toThrow();
+  });
+
+  test('joined documents remap node references once, rebase time, and lookup never returns a later capture', () => {
+    const start = 1_000_000;
+    const snapshot = (timestamp: number) => ({ type: 2, timestamp, data: { node: { id: 1, type: 0, childNodes: [] }, initialOffset: { top: 0, left: 0 } } });
+    // Both documents reuse mirror IDs 4 and 5; the first event comes 250 ms after the clock start.
+    const joined = joinCaptureDocuments(start, 5000, [
+      { documentId: 'doc-a', sequence: 0, events: [snapshot(start + 250), tagged(start + 400, evidence(4, 400))], observations: [] },
+      { documentId: 'doc-b', sequence: 1, events: [snapshot(start + 2000), tagged(start + 2600, evidence(4, 2600))], observations: [] },
+    ] as never);
+    const [first, second] = joined.events.filter(event => event.type === 5).map(event => (event.data as { payload: DeepEvidence }).payload);
+    expect([first!.at, second!.at]).toEqual([150, 2350]);
+    expect(first!.rootNodeId).not.toBe(second!.rootNodeId);
+    for (const item of [first!, second!]) {
+      const child = item.structure.nodes[1]!.nodeId;
+      expect([item.element.nodeId, item.structure.nodes[0]!.nodeId, item.structure.nodes[1]!.parentId, item.css.refs[0]!.source.nodeId]).toEqual(Array(4).fill(item.rootNodeId));
+      expect(item.css.rules[0]!.nodeIds).toEqual([item.rootNodeId, child]);
+      expect(item.css.pseudo[0]!.nodeId).toBe(child);
+      expect(item.css.rules[0]!.ruleId).toBe(7);
+      expect(item.css.refs[0]!.ref).toBe('a1');
+      expect(item.observedAt).toBe('2026-12-03T10:00:00.000Z');
+    }
+    const recording = { events: joined.events };
+    expect(deepEvidenceAt(recording, first!.rootNodeId, 149)).toBeUndefined();
+    expect(deepEvidenceAt(recording, first!.rootNodeId, 5000)).toBe(first);
+    expect(deepEvidenceAt(recording, second!.rootNodeId, 2000)).toBeUndefined();
+    expect(deepEvidenceAt(recording, second!.structure.nodes[1]!.nodeId, 2350)).toBe(second);
+  });
 });

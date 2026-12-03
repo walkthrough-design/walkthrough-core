@@ -1,4 +1,5 @@
-import { structureStyleProperties } from './capture';
+import type { CapturedStructure, ElementEvidence } from './index';
+import { captureElement, captureStructure, structureStyleProperties } from './capture';
 import { fragment, replaceCssUrls } from './replay';
 
 export const MAX_COMPONENT_RULES = 400;
@@ -224,6 +225,33 @@ export function collectComponentCss(root: Element, getNodeId: (element: Element)
     }));
   }
   return { css, candidates };
+}
+
+export const DEEP_EVIDENCE_TAG = 'walkthrough:deep-evidence';
+export const MAX_DEEP_EVIDENCE_BYTES = 256_000;
+/**
+ * A component the user picked during a recording, read in the same document by the same recorder: node IDs are
+ * that recording's, and `at` is recording time. observedAt is wall-clock UTC.
+ */
+export interface DeepEvidence {
+  version: 1;
+  provenance: 'live-selection';
+  observedAt: string;
+  at: number;
+  viewport: { width: number; height: number };
+  rootNodeId: number;
+  element: ElementEvidence;
+  structure: CapturedStructure;
+  css: ComponentCss;
+}
+
+/** Captures a picked component. The candidate URL map stays with the caller (the capture realm); it is never part of the evidence. */
+export function captureDeepEvidence(root: Element, getNodeId: (element: Element) => number, at: number): { evidence: DeepEvidence; candidates: Map<string, string> } {
+  const rootNodeId = getNodeId(root);
+  if (rootNodeId < 0) throw new Error('This element is not part of the recording.');
+  const win = root.ownerDocument.defaultView!;
+  const { css, candidates } = collectComponentCss(root, getNodeId, 'captured');
+  return { evidence: { version: 1, provenance: 'live-selection', observedAt: new Date().toISOString(), at, viewport: { width: win.innerWidth, height: win.innerHeight }, rootNodeId, element: captureElement(root, rootNodeId), structure: captureStructure(root, getNodeId), css }, candidates };
 }
 
 /** Splits a selector list at top-level commas (not inside :is(), :not(), attribute values or strings). */

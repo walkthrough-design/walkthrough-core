@@ -1,6 +1,7 @@
 import { CONTROL_KEYS, MAX_STRUCTURE_NODES, SEMANTIC_ATTRIBUTES, STRUCTURE_STYLE_SET, STYLE_PROPERTIES, type CaptureBatch, type CapturedStructure, type Recording, type ElementEvidence, type Observation, type Remix, type eventWithTime } from './index';
 import { validTextEdits, validTextParts } from './text';
 import { MOTION_TAG, isMotionSample, type MotionSample } from './motion';
+import { DEEP_EVIDENCE_TAG, MAX_DEEP_EVIDENCE_BYTES, type DeepEvidence } from './component-css';
 
 export const MAX_RECORDING_BYTES = 128 * 1024 * 1024;
 export const MAX_EVENTS = 250_000;
@@ -50,10 +51,50 @@ function element(value: unknown): value is ElementEvidence {
   return value.animations.every(item => object(item) && typeof item.name === 'string' && finite(item.duration) && finite(item.delay) && finite(item.iterations) && (item.infinite === undefined || typeof item.infinite === 'boolean') && typeof item.easing === 'string' && Array.isArray(item.keyframes) && item.keyframes.every(frame => object(frame) && Object.values(frame).every(v => v === null || typeof v === 'string' || finite(v))));
 }
 
+const CSS_KEYS = ['provenance', 'rules', 'keyframes', 'fontFaces', 'properties', 'pseudo', 'customProperties', 'animations', 'sheets', 'refs', 'omitted'];
+const nodeId = (value: unknown) => finite(value) && Number.isInteger(value) && value >= 0;
+const record = (value: unknown) => object(value) && Object.values(value).every(item => typeof item === 'string');
+/** Checks a deep evidence payload exactly: closed shape, one UTF-8 bound, and no resource address other than an inert token. */
+export function readDeepEvidence(value: unknown): DeepEvidence {
+  assert(object(value) && Object.keys(value).sort().join() === 'at,css,element,observedAt,provenance,rootNodeId,structure,version,viewport', 'malformed deep evidence.');
+  const text = JSON.stringify(value);
+  assert(new TextEncoder().encode(text).length <= MAX_DEEP_EVIDENCE_BYTES, 'deep evidence over its size bound.');
+  assert(value.version === 1 && value.provenance === 'live-selection' && typeof value.observedAt === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value.observedAt) && finite(value.at) && value.at >= 0, 'malformed deep evidence.');
+  assert(object(value.viewport) && finite(value.viewport.width) && finite(value.viewport.height) && nodeId(value.rootNodeId), 'malformed deep evidence.');
+  assert(element(value.element) && value.element.nodeId === value.rootNodeId && structure(value.structure) && value.structure.nodes[0]?.nodeId === value.rootNodeId, 'malformed deep evidence element.');
+  const css = value.css;
+  assert(object(css) && Object.keys(css).sort().join() === [...CSS_KEYS].sort().join() && ['captured', 'recomputed'].includes(css.provenance as string) && CSS_KEYS.slice(1).every(key => Array.isArray(css[key])), 'malformed component css.');
+  const list = (key: string, check: (item: Record<string, unknown>) => boolean) => assert((css[key] as unknown[]).every(item => object(item) && check(item)), `malformed component css ${key}.`);
+  list('rules', item => finite(item.ruleId) && typeof item.selector === 'string' && strings(item.conditions) && Array.isArray(item.nodeIds) && item.nodeIds.every(nodeId) && strings(item.states) && record(item.declarations));
+  list('keyframes', item => typeof item.name === 'string' && strings(item.conditions) && Array.isArray(item.frames) && item.frames.every(frame => object(frame) && typeof frame.key === 'string' && record(frame.declarations)));
+  list('fontFaces', item => typeof item.family === 'string' && finite(item.ruleId) && record(item.declarations));
+  list('properties', item => typeof item.name === 'string' && record(item.declarations));
+  list('pseudo', item => nodeId(item.nodeId) && ['::before', '::after'].includes(item.pseudo as string) && typeof item.content === 'string' && record(item.styles));
+  list('customProperties', item => nodeId(item.nodeId) && typeof item.name === 'string' && typeof item.value === 'string');
+  list('animations', item => nodeId(item.nodeId) && typeof item.name === 'string' && Array.isArray(item.keyframes) && item.keyframes.every(frame => object(frame) && Object.values(frame).every(v => v === null || typeof v === 'string' || finite(v))) && finite(item.duration) && finite(item.delay) && finite(item.iterations) && typeof item.easing === 'string' && typeof item.playState === 'string');
+  list('sheets', item => finite(item.index) && typeof item.readable === 'boolean' && finite(item.rules));
+  list('refs', item => Object.keys(item).sort().join() === 'kind,ref,source,urlClass' && typeof item.ref === 'string' && /^a\d+$/.test(item.ref) && object(item.source) && Object.keys(item.source).every(key => ['nodeId', 'property', 'pseudo', 'ruleId'].includes(key)) && (item.source.nodeId === undefined || nodeId(item.source.nodeId)));
+  list('omitted', item => typeof item.kind === 'string' && finite(item.count) && typeof item.reason === 'string');
+  // No URL, candidate map or bytes travel with the evidence: every url() is a ref token, omitted, or a same-document fragment.
+  assert(!/url\(\s*["']?(?!asset:a\d+\)|omitted\)|#)/i.test(JSON.stringify(css)), 'component css holds a resource address.');
+  return value as unknown as DeepEvidence;
+}
+
+/** Deep evidence captured during the recording, in time order. */
+export function listDeepEvidence(recording: Pick<Recording, 'events'>): DeepEvidence[] {
+  return recording.events.flatMap(event => event.type === 5 && event.data.tag === DEEP_EVIDENCE_TAG ? [event.data.payload as DeepEvidence] : []).sort((a, b) => a.at - b.at);
+}
+
+/** The latest deep evidence for a node (its root or a node of its structure) captured at or before `at`; never a later one. */
+export function deepEvidenceAt(recording: Pick<Recording, 'events'>, nodeId: number, at: number): DeepEvidence | undefined {
+  return listDeepEvidence(recording).filter(item => item.at <= at && (item.rootNodeId === nodeId || item.structure.nodes.some(node => node.nodeId === nodeId))).at(-1);
+}
+
 export function readReplayEvent(event: unknown): eventWithTime {
   assert(object(event) && finite(event.timestamp) && Number.isInteger(event.type) && Number(event.type) >= 0 && Number(event.type) <= 6 && object(event.data), 'malformed replay event.');
   if (event.type === 2) assert(object(event.data.node) && finite(event.data.node.id), 'full snapshot is missing its document.');
   if (event.type === 5 && event.data.tag === MOTION_TAG) assert(isMotionSample(event.data.payload), 'malformed motion evidence.');
+  if (event.type === 5 && event.data.tag === DEEP_EVIDENCE_TAG) readDeepEvidence(event.data.payload);
   return event as unknown as eventWithTime;
 }
 
@@ -176,6 +217,23 @@ export function joinCaptureDocuments(startEpoch: number, duration: number, chunk
           ...(sample.clockAt === undefined ? {} : { clockAt: sample.clockAt - offset }),
           ...(sample.definition ? { definition: { ...sample.definition, nodeId: id(nodes, document, sample.definition.nodeId) } } : {}),
         } } });
+      } else if (event.type === 5 && event.data.tag === DEEP_EVIDENCE_TAG) {
+        // Node references are remapped once, explicitly; rule and ref IDs, observedAt and viewport stay as captured.
+        const evidence = readDeepEvidence(event.data.payload);
+        const node = (value: number) => id(nodes, document, value);
+        const css = evidence.css;
+        events.push({ ...event, data: { ...event.data, payload: {
+          ...evidence, at: Math.max(0, evidence.at - offset), rootNodeId: node(evidence.rootNodeId),
+          element: { ...evidence.element, nodeId: node(evidence.element.nodeId) },
+          structure: remap(structuredClone(evidence.structure), document) as DeepEvidence['structure'],
+          css: { ...css,
+            rules: css.rules.map(rule => ({ ...rule, nodeIds: rule.nodeIds.map(node) })),
+            pseudo: css.pseudo.map(item => ({ ...item, nodeId: node(item.nodeId) })),
+            customProperties: css.customProperties.map(item => ({ ...item, nodeId: node(item.nodeId) })),
+            animations: css.animations.map(item => ({ ...item, nodeId: node(item.nodeId) })),
+            refs: css.refs.map(ref => ref.source.nodeId === undefined ? ref : { ...ref, source: { ...ref.source, nodeId: node(ref.source.nodeId) } }),
+          },
+        } satisfies DeepEvidence } });
       } else {
         const mapped = remap(event, document) as Recording['events'][number];
         if (mapped.type === 3 && mapped.data.source === 14) for (const range of mapped.data.ranges) {
