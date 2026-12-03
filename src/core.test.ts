@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { MAX_PANEL_STATES, MAX_PANEL_STATE_BYTES, applyPanelState } from './interaction';
 import { MAX_SVG_BYTES, MAX_SVG_NODES, MAX_SVG_VALUE } from './svg';
+import { splitSelectors } from './component-css';
 import { MAX_EVENTS, MAX_STRUCTURE_NODES, adjacentStep, buildInteraction, createExport, getControlKey, getReplaySteps, readRecording, readRemix, recordingHash, parseRecording, sanitizeReplayEvents, type CapturedStructure, type ElementEvidence, type PanelEvidence, type Recording, type Remix, type Selection } from './index';
 import { MOTION_TAG, isMotionSample, motionTime, type MotionSample } from './motion';
 import { initialReplayTime, observationReplayTime } from './timeline';
@@ -667,7 +668,7 @@ test('svg recovery stays within its node and byte bounds and names what it left 
 
 test('every spelling of a resource address is neutral in replay and in exported values', () => {
   // Chromium loads each of these (checked with a local server): escaped url() names and image-set strings.
-  const spellings = ['\\75 rl(https://x.test/a)', 'u\\rl(https://x.test/b)', '\\55\\52\\4c(https://x.test/c)', '\\000075\\72 l(https://x.test/d)', 'image-set("https://x.test/e" 1x)', '-webkit-image-set("https://x.test/f" 1x)', 'IMAGE("https://x.test/g")', 'url(https://x.test/h)'];
+  const spellings = ['\\75 rl(https://x.test/a)', 'u\\rl(https://x.test/b)', '\\55\\52\\4c(https://x.test/c)', '\\000075\\72 l(https://x.test/d)', 'image-set("https://x.test/e" 1x)', '-webkit-image-set("https://x.test/f" 1x)', 'IMAGE("https://x.test/g")', 'url(https://x.test/h)', 'url(blob:https://x.test/k)', 'URL( "BLOB:https://x.test/l" )', 'url(\\62 lob:https://x.test/m)', 'url(//x.test/n)', 'url(data:image/svg+xml;base64,PHN2Zz4=#x.test)'];
   for (const value of spellings) {
     const replay = JSON.stringify(sanitizeReplayEvents([{ type: 2, timestamp: 1, data: { initialOffset: { top: 0, left: 0 }, node: { type: 2, id: 1, tagName: 'div', attributes: { style: `background-image:${value}` }, childNodes: [{ type: 3, id: 2, isStyle: true, textContent: `.a{background:${value}}@\\69mport "https://x.test/i";` }] } } } as Recording['events'][number]]));
     expect(replay).not.toMatch(/(?<![\w-])(?:-webkit-)?image(?:-set)?\s*\(|x\.test/i);
@@ -683,5 +684,9 @@ test('every spelling of a resource address is neutral in replay and in exported 
 test('replay keeps a same-document svg href recorded as the page URL plus #id, and nothing else', () => {
   const svg = (href: string) => (sanitizeReplayEvents([recording.events[0]!, { type: 2, timestamp: 1001, data: { initialOffset: { top: 0, left: 0 }, node: { type: 2, id: 1, tagName: 'use', isSVG: true, attributes: { href }, childNodes: [] } } } as Recording['events'][number]])[1] as { data: { node: { attributes: object } } }).data.node.attributes;
   expect(svg('https://example.com/#icon')).toEqual({ href: '#icon' });
-  for (const href of ['https://example.com/other#icon', 'https://x.test/#icon', 'https://example.com/#a\\:b']) expect(svg(href)).toEqual({});
+  for (const href of ['https://example.com/other#icon', 'https://x.test/#icon', 'https://example.com/#a\\:b', 'blob:https://example.com/#icon', 'data:image/svg+xml,<svg/>#icon', '//example.com/#icon']) expect(svg(href)).toEqual({});
+});
+
+test('selector lists split only at top-level commas', () => {
+  expect(splitSelectors('.a, .b:is(.c, .d) > e,[data-x="1,2"] , .f\\,g,::before')).toEqual(['.a', '.b:is(.c, .d) > e', '[data-x="1,2"]', '.f\\,g', '::before']);
 });

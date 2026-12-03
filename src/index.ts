@@ -113,6 +113,7 @@ export * from './export';
 export * from './replay';
 export * from './interaction';
 export * from './svg';
+export * from './component-css';
 export * from './observer';
 export * from './timeline';
 export * from './motion';

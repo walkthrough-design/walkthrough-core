@@ -15,11 +15,14 @@ const letters = (value: string) => value.replace(/\\(?:([0-9a-fA-F]{1,6})(?:\r\n
   return /^[A-Za-z]$/.test(decoded) ? decoded : match;
 });
 /** Replaces every CSS url() whose target fails `keep`. Replay and export read URLs with this one parser. */
-export const replaceCssUrls = (value: string, keep: (url: string) => boolean, replacement: string) => letters(value)
+export const replaceCssUrls = (value: string, keep: (url: string) => boolean, replacement: string | ((url: string) => string)) => letters(value)
   // image-set() and image() also load plain strings: the whole function becomes none, or an unknown (invalid) name.
   .replace(/(?<![\w-])(?:-webkit-)?image(?:-set)?\s*\((?:[^()"'\\]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\([^()]*\))*\)/gi, 'none')
   .replace(/(?<![\w-])(?:-webkit-)?image(?:-set)?\s*\(/gi, 'blocked-image(')
-  .replace(/url\s*\((?:[^"'\\)]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')*\)/gi, match => keep(match.slice(match.indexOf('(') + 1, -1).trim().replace(/^(["'])(.*)\1$/s, '$2')) ? match : replacement);
+  .replace(/url\s*\((?:[^"'\\)]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')*\)/gi, match => {
+    const url = match.slice(match.indexOf('(') + 1, -1).trim().replace(/^(["'])(.*)\1$/s, '$2');
+    return keep(url) ? match : typeof replacement === 'string' ? replacement : replacement(url);
+  });
 const remoteCss = (value: string) => replaceCssUrls(letters(value)
   .replace(/@import\b(?:url\s*\((?:[^"'\\)]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')*\)|[^;"'\\]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')*(?:;|$)/gi, ''), offline, 'none');
 
