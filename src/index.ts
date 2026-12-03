@@ -101,6 +101,7 @@ export interface InteractionContext {
   checkpoints: { at: number; state: 'open' | 'closed' | 'unknown'; element: ElementEvidence; panel?: ElementEvidence }[];
   events: Observation[];
   gaps: string[];
+  panelStates?: import('./interaction').PanelStates;
 }
 
 export * from './capture';

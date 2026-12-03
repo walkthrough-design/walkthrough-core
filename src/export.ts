@@ -38,12 +38,28 @@ export function createExport(recording: Recording, selection: Selection, format:
       ...(options.states ? { states: item.states } : {}),
     };
   };
-  const structureData = (structure: NonNullable<Selection['structure']>) => ({
-    truncated: structure.truncated,
-    nodes: structure.nodes.map(node => {
-        const values = { ...node.styles, ...editsFor(node) };
-        return { nodeId: node.nodeId, parentId: node.parentId, tag: node.tag, text: node.text, ...(node.content ? { content: node.content } : {}), attributes: semantic(node.attributes), cssClass: node.nodeId === element.nodeId ? 'captured-element' : `interaction-node-${node.nodeId}`, ...(options.styles ? { styles: Object.fromEntries(Object.entries(values).filter(([key]) => !isMotion(key))) } : {}), ...(options.animations ? { motionStyles: Object.fromEntries(Object.entries(values).filter(([key]) => isMotion(key))) } : {}) };
-      }),
+  const nodeData = (node: NonNullable<Selection['structure']>['nodes'][number]) => {
+    const values = { ...node.styles, ...editsFor(node) };
+    return { nodeId: node.nodeId, parentId: node.parentId, tag: node.tag, text: node.text, ...(node.content ? { content: node.content } : {}), attributes: semantic(node.attributes), cssClass: node.nodeId === element.nodeId ? 'captured-element' : `interaction-node-${node.nodeId}`, ...(options.styles ? { styles: Object.fromEntries(Object.entries(values).filter(([key]) => !isMotion(key))) } : {}), ...(options.animations ? { motionStyles: Object.fromEntries(Object.entries(values).filter(([key]) => isMotion(key))) } : {}) };
+  };
+  const structureData = (structure: NonNullable<Selection['structure']>) => ({ truncated: structure.truncated, nodes: structure.nodes.map(nodeData) });
+  const stateIds = context?.panelStates?.states.flatMap(state => state.added.map(node => node.nodeId)) ?? [];
+  const allowed = (key: string) => isMotion(key) ? options.animations : options.styles;
+  const panelStatesData = (states: NonNullable<NonNullable<typeof context>['panelStates']>) => ({
+    baseAt: states.baseAt,
+    states: states.states.map(({ added, changed, ...state }) => ({
+      ...state,
+      added: added.map(nodeData),
+      changed: changed.map(({ styles, unsetStyles, attributes, ...change }) => {
+        // Same split as structure nodes: layout styles and motion styles, each only when exported.
+        const kept = Object.entries(styles ?? {}).filter(([key]) => allowed(key));
+        const layout = Object.fromEntries(kept.filter(([key]) => !isMotion(key)));
+        const motion = Object.fromEntries(kept.filter(([key]) => isMotion(key)));
+        const unset = (unsetStyles ?? []).filter(allowed);
+        return { ...change, ...(attributes ? { attributes: semantic(attributes) } : {}), ...(Object.keys(layout).length ? { styles: layout } : {}), ...(Object.keys(motion).length ? { motionStyles: motion } : {}), ...(unset.length ? { unsetStyles: unset } : {}) };
+      }).filter(change => Object.keys(change).length > 1), // a change only in excluded categories is not listed
+    })),
+    omitted: states.omitted,
   });
   const allStyles = { ...element.styles, ...selection.overrides };
   const styles = Object.fromEntries(Object.entries(allStyles).filter(([property]) => !isMotion(property)));
@@ -61,6 +77,7 @@ export function createExport(recording: Recording, selection: Selection, format:
       provenance: context.panel.structureProvenance,
       ...structureData(context.panel.structure),
     } } : {}),
+    ...(includeStructure && context.panel.structure && context.panelStates ? { panelStates: panelStatesData(context.panelStates) } : {}),
     ...(options.states ? { checkpoints: context.checkpoints.map(item => ({ at: item.at, state: item.state, trigger: evidence(item.element), ...(item.panel ? { panel: evidence(item.panel) } : {}) })) } : {}),
     ...(options.interactions ? { events: context.events.map(eventData) } : {}),
     gaps: [...context.gaps, viewportGap],
@@ -71,7 +88,7 @@ export function createExport(recording: Recording, selection: Selection, format:
     element: describe(element),
     ...(options.styles ? { styles } : {}),
     ...(options.animations ? { animations: element.animations, motionStyles } : {}),
-    ...(options.animations ? { motionTimeline: selectedMotion(recording, new Set([element.nodeId, ...(includeStructure ? selection.structure?.nodes.map(node => node.nodeId) ?? [] : []), ...(context ? [context.trigger.element.nodeId, context.panel.element.nodeId, ...(includeStructure ? context.panel.structure?.nodes.map(node => node.nodeId) ?? [] : [])] : [])])) } : {}),
+    ...(options.animations ? { motionTimeline: selectedMotion(recording, new Set([element.nodeId, ...(includeStructure ? selection.structure?.nodes.map(node => node.nodeId) ?? [] : []), ...(context ? [context.trigger.element.nodeId, context.panel.element.nodeId, ...(includeStructure ? [...context.panel.structure?.nodes.map(node => node.nodeId) ?? [], ...stateIds] : [])] : [])])) } : {}),
     ...(options.states ? { states: element.states } : {}),
     ...(options.interactions ? { interactions } : {}),
     previewEdits: edits,
@@ -127,6 +144,7 @@ export function createExport(recording: Recording, selection: Selection, format:
       sections.push(`.interaction-node-${node.nodeId} {\n${values}\n}`);
     }
     if (options.states) sections.push(`/* Observed checkpoints:\n${context.checkpoints.map(item => `  ${(item.at / 1000).toFixed(2)}s ${item.state}`).join('\n')}\n*/`);
+    if (includeStructure && context.panelStates?.states.length) sections.push(`/* Observed panel content changes (deltas in JSON and AI prompt exports):\n${context.panelStates.states.map(state => `  ${(state.at / 1000).toFixed(2)}s +${state.added.length} -${state.removed.length} ~${state.changed.length}`).join('\n')}\n*/`);
   }
   if (options.interactions) sections.push(`/* Observed interaction timeline (at = sampled evidence, eventAt = input receipt):\n${(context ? context.events.map(eventData) : interactions).map(item => `  ${(item.at / 1000).toFixed(2)}s ${quote(item.trigger)}${'eventAt' in item && item.eventAt !== undefined ? ` eventAt=${(item.eventAt / 1000).toFixed(2)}s` : ''}${'key' in item ? ` ${quote(String(item.key))}` : ''} ${quote(item.states?.join(' ') ?? '')}`).join('\n') || '  No observed triggers for this element.'}\n*/`);
   return sections.join('\n\n');
