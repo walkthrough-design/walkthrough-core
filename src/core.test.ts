@@ -716,6 +716,38 @@ describe('deep evidence', () => {
     ]) expect(() => readReplayEvent(tagged(1, bad))).toThrow();
   });
 
+  test('an unknown field at any nested level is rejected, so nothing extra can be exported', () => {
+    const extra = { candidates: { a1: 'https://x.test/a.png' } };
+    const inject: ((item: DeepEvidence) => void)[] = [
+      item => Object.assign(item.viewport, extra),
+      item => Object.assign(item.element, extra),
+      item => Object.assign(item.element.rect, extra),
+      item => Object.assign(item.structure, extra),
+      item => Object.assign(item.structure.nodes[1]!, extra),
+      item => Object.assign(item.css.rules[0]!, extra),
+      item => { item.css.keyframes = [{ name: 'k', conditions: [], frames: [{ key: 'from', declarations: {}, ...extra } as never] }]; },
+      item => { item.css.fontFaces = [{ family: 'F', ruleId: 1, declarations: {}, ...extra } as never]; },
+      item => { item.css.sheets = [{ index: 0, kind: 'inline', readable: true, rules: 1, ...extra } as never]; },
+      item => Object.assign(item.css.pseudo[0]!, extra),
+      item => Object.assign(item.css.refs[0]!.source, extra),
+      item => { (item.css.refs[0]!.source as Record<string, unknown>).ruleId = 'seven'; },
+      item => { (item.css.refs[0] as Record<string, unknown>).kind = 'script'; },
+      item => { item.css.omitted = [{ kind: 'value', count: 1, reason: 'x', ...extra } as never]; },
+    ];
+    for (const change of inject) {
+      const item = structuredClone(evidence(4, 10));
+      change(item);
+      expect(() => readDeepEvidence(item)).toThrow();
+    }
+  });
+
+  test('a deep capture after the recording ends is rejected', () => {
+    const base = { format: 'walkthrough', version: 1, id: 'r', name: 'r', createdAt: '2026-12-03T10:00:00.000Z', source: { url: 'https://x.test/', title: 't', viewport: { width: 800, height: 600 } }, complete: true, gaps: [], observations: [] };
+    const events = (at: number) => [{ type: 4, timestamp: 1000, data: { href: 'https://x.test/', width: 800, height: 600 } }, { type: 2, timestamp: 1000, data: { node: { id: 1, type: 0, childNodes: [] }, initialOffset: { top: 0, left: 0 } } }, tagged(1000 + at, evidence(4, at))];
+    expect(() => readRecording({ ...base, duration: 2000, events: events(1500) })).not.toThrow();
+    expect(() => readRecording({ ...base, duration: 2000, events: events(9000) })).toThrow('after the recording ends');
+  });
+
   test('joined documents remap node references once, rebase time, and lookup never returns a later capture', () => {
     const start = 1_000_000;
     const snapshot = (timestamp: number) => ({ type: 2, timestamp, data: { node: { id: 1, type: 0, childNodes: [] }, initialOffset: { top: 0, left: 0 } } });

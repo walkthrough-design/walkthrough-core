@@ -51,33 +51,51 @@ function element(value: unknown): value is ElementEvidence {
   return value.animations.every(item => object(item) && typeof item.name === 'string' && finite(item.duration) && finite(item.delay) && finite(item.iterations) && (item.infinite === undefined || typeof item.infinite === 'boolean') && typeof item.easing === 'string' && Array.isArray(item.keyframes) && item.keyframes.every(frame => object(frame) && Object.values(frame).every(v => v === null || typeof v === 'string' || finite(v))));
 }
 
-const CSS_KEYS = ['provenance', 'rules', 'keyframes', 'fontFaces', 'properties', 'pseudo', 'customProperties', 'animations', 'sheets', 'refs', 'omitted'];
 const nodeId = (value: unknown) => finite(value) && Number.isInteger(value) && value >= 0;
 const record = (value: unknown) => object(value) && Object.values(value).every(item => typeof item === 'string');
-/** Checks a deep evidence payload exactly: closed shape, one UTF-8 bound, and no resource address other than an inert token. */
+/** Exactly these fields: every required one present, nothing unknown. */
+const only = (value: unknown, required: string[], optional: string[] = []): value is Record<string, unknown> =>
+  object(value) && required.every(key => key in value) && Object.keys(value).every(key => required.includes(key) || optional.includes(key));
+const frames = (value: unknown) => Array.isArray(value) && value.every(frame => object(frame) && Object.values(frame).every(v => v === null || typeof v === 'string' || finite(v)));
+const timing = ['name', 'keyframes', 'duration', 'delay', 'easing', 'iterations'];
+const timed = (item: Record<string, unknown>) => typeof item.name === 'string' && frames(item.keyframes) && finite(item.duration) && finite(item.delay) && finite(item.iterations) && typeof item.easing === 'string' && (item.infinite === undefined || typeof item.infinite === 'boolean');
+/**
+ * Checks a deep evidence payload exactly: a closed shape at every level, one UTF-8 bound,
+ * and no resource address other than an inert token. Unknown fields anywhere are rejected, not dropped.
+ */
 export function readDeepEvidence(value: unknown): DeepEvidence {
-  assert(object(value) && Object.keys(value).sort().join() === 'at,css,element,observedAt,provenance,rootNodeId,structure,version,viewport', 'malformed deep evidence.');
-  const text = JSON.stringify(value);
-  assert(new TextEncoder().encode(text).length <= MAX_DEEP_EVIDENCE_BYTES, 'deep evidence over its size bound.');
-  assert(value.version === 1 && value.provenance === 'live-selection' && typeof value.observedAt === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value.observedAt) && finite(value.at) && value.at >= 0, 'malformed deep evidence.');
-  assert(object(value.viewport) && finite(value.viewport.width) && finite(value.viewport.height) && nodeId(value.rootNodeId), 'malformed deep evidence.');
-  assert(element(value.element) && value.element.nodeId === value.rootNodeId && structure(value.structure) && value.structure.nodes[0]?.nodeId === value.rootNodeId, 'malformed deep evidence element.');
-  const css = value.css;
-  assert(object(css) && Object.keys(css).sort().join() === [...CSS_KEYS].sort().join() && ['captured', 'recomputed'].includes(css.provenance as string) && CSS_KEYS.slice(1).every(key => Array.isArray(css[key])), 'malformed component css.');
-  const list = (key: string, check: (item: Record<string, unknown>) => boolean) => assert((css[key] as unknown[]).every(item => object(item) && check(item)), `malformed component css ${key}.`);
-  list('rules', item => finite(item.ruleId) && typeof item.selector === 'string' && strings(item.conditions) && Array.isArray(item.nodeIds) && item.nodeIds.every(nodeId) && strings(item.states) && record(item.declarations));
-  list('keyframes', item => typeof item.name === 'string' && strings(item.conditions) && Array.isArray(item.frames) && item.frames.every(frame => object(frame) && typeof frame.key === 'string' && record(frame.declarations)));
-  list('fontFaces', item => typeof item.family === 'string' && finite(item.ruleId) && record(item.declarations));
-  list('properties', item => typeof item.name === 'string' && record(item.declarations));
-  list('pseudo', item => nodeId(item.nodeId) && ['::before', '::after'].includes(item.pseudo as string) && typeof item.content === 'string' && record(item.styles));
-  list('customProperties', item => nodeId(item.nodeId) && typeof item.name === 'string' && typeof item.value === 'string');
-  list('animations', item => nodeId(item.nodeId) && typeof item.name === 'string' && Array.isArray(item.keyframes) && item.keyframes.every(frame => object(frame) && Object.values(frame).every(v => v === null || typeof v === 'string' || finite(v))) && finite(item.duration) && finite(item.delay) && finite(item.iterations) && typeof item.easing === 'string' && typeof item.playState === 'string');
-  list('sheets', item => finite(item.index) && typeof item.readable === 'boolean' && finite(item.rules));
-  list('refs', item => Object.keys(item).sort().join() === 'kind,ref,source,urlClass' && typeof item.ref === 'string' && /^a\d+$/.test(item.ref) && object(item.source) && Object.keys(item.source).every(key => ['nodeId', 'property', 'pseudo', 'ruleId'].includes(key)) && (item.source.nodeId === undefined || nodeId(item.source.nodeId)));
-  list('omitted', item => typeof item.kind === 'string' && finite(item.count) && typeof item.reason === 'string');
+  const fail = (what: string) => { throw new Error(`Invalid recording: malformed deep evidence ${what}.`); };
+  if (!only(value, ['version', 'provenance', 'observedAt', 'at', 'viewport', 'rootNodeId', 'element', 'structure', 'css'])) fail('envelope');
+  const evidence = value as Record<string, unknown>;
+  assert(new TextEncoder().encode(JSON.stringify(evidence)).length <= MAX_DEEP_EVIDENCE_BYTES, 'deep evidence over its size bound.');
+  if (evidence.version !== 1 || evidence.provenance !== 'live-selection' || typeof evidence.observedAt !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(evidence.observedAt) || !finite(evidence.at) || evidence.at < 0 || !nodeId(evidence.rootNodeId)) fail('envelope');
+  if (!only(evidence.viewport, ['width', 'height']) || !finite(evidence.viewport.width) || !finite(evidence.viewport.height)) fail('viewport');
+  const picked = evidence.element;
+  if (!only(picked, ['nodeId', 'tag', 'selector', 'label', 'styles', 'rect', 'states', 'animations'], ['attributes']) || !element(picked) || picked.nodeId !== evidence.rootNodeId
+    || !only(picked.rect, ['x', 'y', 'width', 'height']) || !picked.animations.every(item => only(item, timing, ['infinite']))) fail('element');
+  const tree = evidence.structure;
+  if (!only(tree, ['nodes', 'truncated'], ['styleSet']) || !structure(tree) || tree.nodes[0]?.nodeId !== evidence.rootNodeId
+    || !tree.nodes.every(node => only(node, ['nodeId', 'parentId', 'tag', 'text', 'attributes', 'styles'], ['content']))) fail('structure');
+  const css = evidence.css as Record<string, unknown>;
+  if (!only(css, ['provenance', 'rules', 'keyframes', 'fontFaces', 'properties', 'pseudo', 'customProperties', 'animations', 'sheets', 'refs', 'omitted']) || !['captured', 'recomputed'].includes(css.provenance as string)) fail('css');
+  const list = (key: string, required: string[], optional: string[], check: (item: Record<string, unknown>) => boolean) => {
+    if (!Array.isArray(css[key]) || !(css[key] as unknown[]).every(item => only(item, required, optional) && check(item))) fail(`css ${key}`);
+  };
+  list('rules', ['ruleId', 'selector', 'conditions', 'nodeIds', 'states', 'declarations'], ['pseudo'], item => finite(item.ruleId) && typeof item.selector === 'string' && strings(item.conditions) && Array.isArray(item.nodeIds) && item.nodeIds.every(nodeId) && strings(item.states) && record(item.declarations) && (item.pseudo === undefined || typeof item.pseudo === 'string'));
+  list('keyframes', ['name', 'conditions', 'frames'], [], item => typeof item.name === 'string' && strings(item.conditions) && Array.isArray(item.frames) && item.frames.every(frame => only(frame, ['key', 'declarations']) && typeof frame.key === 'string' && record(frame.declarations)));
+  list('fontFaces', ['family', 'ruleId', 'declarations'], [], item => typeof item.family === 'string' && finite(item.ruleId) && record(item.declarations));
+  list('properties', ['name', 'declarations'], [], item => typeof item.name === 'string' && record(item.declarations));
+  list('pseudo', ['nodeId', 'pseudo', 'content', 'styles'], [], item => nodeId(item.nodeId) && ['::before', '::after'].includes(item.pseudo as string) && typeof item.content === 'string' && record(item.styles));
+  list('customProperties', ['nodeId', 'name', 'value'], [], item => nodeId(item.nodeId) && typeof item.name === 'string' && typeof item.value === 'string');
+  list('animations', ['nodeId', ...timing, 'playState'], ['infinite'], item => nodeId(item.nodeId) && timed(item) && typeof item.playState === 'string');
+  list('sheets', ['index', 'kind', 'readable', 'rules'], [], item => finite(item.index) && ['inline', 'linked', 'adopted', 'shadow'].includes(item.kind as string) && typeof item.readable === 'boolean' && finite(item.rules));
+  list('refs', ['ref', 'kind', 'source', 'urlClass'], [], item => typeof item.ref === 'string' && /^a\d+$/.test(item.ref) && ['image', 'font', 'other'].includes(item.kind as string) && ['same-origin', 'cross-origin', 'data', 'blob', 'other'].includes(item.urlClass as string)
+    && only(item.source, [], ['nodeId', 'property', 'pseudo', 'ruleId']) && (item.source.nodeId === undefined || nodeId(item.source.nodeId)) && (item.source.ruleId === undefined || finite(item.source.ruleId))
+    && (item.source.property === undefined || typeof item.source.property === 'string') && (item.source.pseudo === undefined || typeof item.source.pseudo === 'string'));
+  list('omitted', ['kind', 'count', 'reason'], [], item => ['rules', 'keyframes', 'pseudo', 'animations', 'properties', 'nested', 'sheet', 'value'].includes(item.kind as string) && finite(item.count) && typeof item.reason === 'string');
   // No URL, candidate map or bytes travel with the evidence: every url() is a ref token, omitted, or a same-document fragment.
   assert(!/url\(\s*["']?(?!asset:a\d+\)|omitted\)|#)/i.test(JSON.stringify(css)), 'component css holds a resource address.');
-  return value as unknown as DeepEvidence;
+  return evidence as unknown as DeepEvidence;
 }
 
 /** Deep evidence captured during the recording, in time order. */
@@ -135,6 +153,7 @@ export function readRecording(value: unknown): Recording {
       assert(motionTracks.has(sample.id), 'motion state has no definition.');
       motionAt = sample.at;
     }
+    if (event.type === 5 && event.data.tag === DEEP_EVIDENCE_TAG) assert((event.data.payload as DeepEvidence).at <= value.duration + 1000, 'deep evidence after the recording ends.');
     last = event.timestamp;
   }
   assert(fullSnapshots > 0, 'a full DOM snapshot is required.');
