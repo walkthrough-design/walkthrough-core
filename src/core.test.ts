@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { MAX_PANEL_STATES, MAX_PANEL_STATE_BYTES, applyPanelState } from './interaction';
 import { MAX_EVENTS, MAX_STRUCTURE_NODES, adjacentStep, buildInteraction, createExport, getControlKey, getReplaySteps, readRecording, readRemix, recordingHash, parseRecording, sanitizeReplayEvents, type CapturedStructure, type ElementEvidence, type PanelEvidence, type Recording, type Remix, type Selection } from './index';
 import { MOTION_TAG, isMotionSample, motionTime, type MotionSample } from './motion';
 import { initialReplayTime, observationReplayTime } from './timeline';
@@ -493,4 +494,98 @@ test('component exports keep edits from multiple layers within the chosen scope'
   expect(json.previewEditsByNode['9999']).toBeUndefined();
   expect(createExport(source, selected, 'code', options)).toContain('color: rgb(1, 2, 3)');
   expect(createExport(source, selected, 'json', { ...options, styles: false })).not.toContain('rgb(1, 2, 3)');
+});
+
+// A synthetic hover preview: the panel keeps a list of rows and a preview card that changes as rows are hovered.
+const node = (nodeId: number, parentId: number | null, tag: string, text: string, children: number[] = [], extra: Partial<CapturedStructure['nodes'][number]> = {}): CapturedStructure['nodes'][number] =>
+  ({ nodeId, parentId, tag, text, content: [...(text ? [{ text }] : []), ...children.map(id => ({ nodeId: id }))], attributes: {}, styles: { display: 'block', color: 'black' }, ...extra });
+const previewDefault: CapturedStructure = { truncated: false, nodes: [
+  node(21, null, 'div', '', [30, 40], { attributes: { id: 'products-panel', 'data-state': 'a' } }), node(30, 21, 'ul', '', [31, 32]), node(31, 30, 'li', 'Alpha'), node(32, 30, 'li', 'Beta'),
+  node(40, 21, 'div', '', [41, 42]), node(41, 40, 'span', 'Latest'), node(42, 40, 'span', 'Default card'),
+] };
+// Hover Alpha: title text and a row style change, the default card is replaced by a new node.
+const previewAlpha: CapturedStructure = { truncated: false, nodes: [
+  node(21, null, 'div', '', [30, 40], { attributes: { id: 'products-panel', 'data-state': 'a' } }), node(30, 21, 'ul', '', [31, 32]), node(31, 30, 'li', 'Alpha', [], { styles: { display: 'block', color: 'blue' } }), node(32, 30, 'li', 'Beta'),
+  node(40, 21, 'div', '', [41, 43]), node(41, 40, 'span', 'Alpha'), node(43, 40, 'span', 'Alpha card'),
+] };
+// Hover Beta: rows reorder, the card moves into the list (reparent), an attribute changes, a style is unset and a node is added.
+const previewBeta: CapturedStructure = { truncated: false, nodes: [
+  node(21, null, 'div', '', [30, 40], { attributes: { id: 'products-panel', 'data-state': 'b' } }), node(30, 21, 'ul', '', [32, 31, 43]), node(32, 30, 'li', 'Beta'), node(31, 30, 'li', 'Alpha'), node(43, 30, 'span', 'Alpha card'),
+  node(40, 21, 'div', '', [41, 44]), node(41, 40, 'span', 'Beta', [], { styles: { display: 'block' } }), node(44, 40, 'img', ''),
+] };
+const hover = (at: number, nodeId: number): Recording['observations'][number] => ({ at, eventAt: at - 2, trigger: 'transitionrun', element: { ...panel, nodeId, tag: 'li', label: `row ${nodeId}`, states: [':hover'], animations: [] } });
+const openWith = (at: number, structure: CapturedStructure): Recording['observations'][number] => ({ at, trigger: 'state-change', element: opened, panel: { ...panelEvidence, structure } });
+const previewRecording: Recording = { ...recording, observations: [
+  { at: 0, trigger: 'pointerover', element: trigger },
+  openWith(50, previewDefault),
+  hover(140, 31), openWith(150, previewAlpha),
+  { at: 160, eventAt: 158, trigger: 'animationstart', element: { ...panel, nodeId: 43, tag: 'span', label: 'Alpha card', animations: [] } },
+  hover(240, 32), openWith(250, previewBeta), openWith(255, previewBeta),
+  { at: 300, trigger: 'state-change', element: trigger },
+] };
+
+test('open panel content changes are exported as ordered deltas that rebuild every observed structure', () => {
+  const original = JSON.stringify(previewRecording);
+  expect(readRecording(previewRecording)).toBe(previewRecording);
+  const context = buildInteraction(previewRecording, { ...interactionSelection, at: 60 })!;
+  expect(context.panel.structure).toEqual(previewDefault);
+  const states = context.panelStates!;
+  // The repeated identical observation at 255 ms adds no state.
+  expect(states).toMatchObject({ baseAt: 50, omitted: [] });
+  expect(states.states.map(state => [state.at, state.nodes, state.removed, state.added.map(item => item.nodeId), state.changed.map(item => item.nodeId)])).toEqual([
+    [150, 7, [42], [43], [31, 40, 41]],
+    [250, 8, [], [44], [21, 30, 31, 40, 41, 43]],
+  ]);
+  expect(states.states[1]!.changed.find(item => item.nodeId === 41)).toEqual({ nodeId: 41, text: 'Beta', content: [{ text: 'Beta' }], unsetStyles: ['color'] });
+  let nodes = context.panel.structure!.nodes;
+  for (const [index, expected] of [previewAlpha, previewBeta].entries()) {
+    nodes = applyPanelState(nodes, states.states[index]!);
+    expect(nodes).toEqual(expected.nodes);
+  }
+  // The hover before each change is kept as a time association, never as a cause.
+  expect(states.states.map(state => state.observedBefore)).toEqual([
+    { at: 140, eventAt: 138, trigger: 'transitionrun', nodeId: 31, states: [':hover'] },
+    { at: 240, eventAt: 238, trigger: 'transitionrun', nodeId: 32, states: [':hover'] },
+  ]);
+  expect(context.events.some(event => event.trigger === 'animationstart' && event.element.nodeId === 43)).toBe(true);
+  expect(context.gaps).toContain('Panel content changed 2 time(s) while open (150–250 ms). panelStates lists each captured change as a delta from the previous state; observedBefore is the last hover, focus or key seen on the panel before it, a time association, not a recovered handler.');
+  expect(JSON.stringify(previewRecording)).toBe(original);
+  // A panel that never changes while open has no panelStates.
+  expect(buildInteraction(interactionRecording, interactionSelection)!.panelStates).toBeUndefined();
+});
+
+test('panel states stay within their count and byte bounds and say exactly what was left out', () => {
+  const states = Array.from({ length: MAX_PANEL_STATES + 8 }, (_, index) => openWith(100 + index, { truncated: false, nodes: [{ ...previewDefault.nodes[0]!, text: `state ${index}`, content: [{ text: `state ${index}` }] }] }));
+  const many = buildInteraction({ ...recording, observations: [{ at: 0, trigger: 'pointerover', element: trigger }, openWith(50, { truncated: false, nodes: [previewDefault.nodes[0]!] }), ...states] }, { ...interactionSelection, at: 60 })!;
+  expect(many.panelStates!.states).toHaveLength(MAX_PANEL_STATES);
+  expect(many.panelStates!.omitted).toEqual([{ from: 100 + MAX_PANEL_STATES, to: 100 + MAX_PANEL_STATES + 7, count: 8, reason: 'state-limit' }]);
+  expect(many.gaps).toContain(`8 observed panel state(s) at ${100 + MAX_PANEL_STATES}–${107 + MAX_PANEL_STATES} ms are not exported: over ${MAX_PANEL_STATES} states.`);
+  const heavy = (at: number, nodeId: number) => openWith(at, { truncated: false, nodes: [{ ...previewDefault.nodes[0]!, content: [{ nodeId }] }, { ...node(nodeId, 21, 'span', ''), styles: { 'font-family': 'x'.repeat(MAX_PANEL_STATE_BYTES / 3) } }] });
+  const large = buildInteraction({ ...recording, observations: [{ at: 0, trigger: 'pointerover', element: trigger }, openWith(50, { truncated: false, nodes: [previewDefault.nodes[0]!] }), heavy(100, 50), heavy(110, 51), heavy(120, 52), heavy(130, 53)] }, { ...interactionSelection, at: 60 })!;
+  expect(large.panelStates!.states.map(state => state.at)).toEqual([100, 110]);
+  expect(large.panelStates!.omitted).toEqual([{ from: 120, to: 130, count: 2, reason: 'byte-budget' }]);
+  expect(JSON.stringify(large.panelStates!.states).length).toBeLessThanOrEqual(MAX_PANEL_STATE_BYTES);
+});
+
+test('exports add panel states, their nodes events and motion without changing the base structure', () => {
+  const sample: MotionSample = { id: 3, at: 160, currentTime: 0, playbackRate: 1, playState: 'running', definition: { nodeId: 43, initial: false, keyframes: [{ opacity: '0', offset: 0 }, { opacity: '1', offset: 1 }], timing: { duration: 200, iterations: 1, delay: 0, endDelay: 0, iterationStart: 0, fill: 'both', direction: 'normal', easing: 'ease' } } };
+  const source: Recording = { ...previewRecording, events: [...previewRecording.events, { type: 5, timestamp: 1160, data: { tag: MOTION_TAG, payload: sample } }] };
+  const at = { ...interactionSelection, at: 60 };
+  const all = { styles: true, animations: true, states: true, interactions: true, structure: true };
+  const json = JSON.parse(createExport(source, at, 'json', all));
+  expect(json.interaction.structure.nodes.map((item: { nodeId: number }) => item.nodeId)).toEqual(previewDefault.nodes.map(item => item.nodeId));
+  expect(json.interaction.panelStates.states.map((state: { at: number }) => state.at)).toEqual([150, 250]);
+  expect(json.interaction.panelStates.states[0].added[0]).toMatchObject({ nodeId: 43, text: 'Alpha card', cssClass: 'interaction-node-43', styles: { color: 'black' } });
+  expect(json.interaction.panelStates.states[0].changed.find((item: { nodeId: number }) => item.nodeId === 31)).toEqual({ nodeId: 31, styles: { color: 'blue' } });
+  expect(json.interaction.events.some((event: { nodeId: number }) => event.nodeId === 43)).toBe(true);
+  expect(json.motionTimeline.samples).toEqual([sample]);
+  // The prompt embeds the same JSON once; CSS lists the change times only.
+  const prompt = createExport(source, at, 'prompt', all);
+  expect(prompt.match(/"panelStates"/g)).toHaveLength(1);
+  expect(createExport(source, at, 'code', all)).toContain('Observed panel content changes (deltas in JSON and AI prompt exports):\n  0.15s +1 -1 ~3\n  0.25s +1 -0 ~6');
+  // Excluded categories stay excluded inside the deltas.
+  const bare = JSON.parse(createExport(source, at, 'json', { ...all, styles: false }));
+  expect(bare.interaction.panelStates.states[0].added[0]).not.toHaveProperty('styles');
+  expect(bare.interaction.panelStates.states[0].changed.find((item: { nodeId: number }) => item.nodeId === 31)).toBeUndefined();
+  expect(JSON.parse(createExport(source, at, 'json', { ...all, structure: false })).interaction).not.toHaveProperty('panelStates');
 });
