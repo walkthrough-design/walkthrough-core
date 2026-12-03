@@ -663,3 +663,18 @@ test('svg recovery stays within its node and byte bounds and names what it left 
   expect(JSON.stringify(svg.subtrees).length).toBeLessThanOrEqual(MAX_SVG_BYTES);
   expect(svg.omitted).toEqual([{ from: 50, to: 50, count: 1, reason: 'node-limit' }, { from: 50, to: 50, count: 1, reason: 'value-limit' }]);
 });
+
+test('every spelling of a resource address is neutral in replay and in exported values', () => {
+  // Chromium loads each of these (checked with a local server): escaped url() names and image-set strings.
+  const spellings = ['\\75 rl(https://x.test/a)', 'u\\rl(https://x.test/b)', '\\55\\52\\4c(https://x.test/c)', '\\000075\\72 l(https://x.test/d)', 'image-set("https://x.test/e" 1x)', '-webkit-image-set("https://x.test/f" 1x)', 'IMAGE("https://x.test/g")', 'url(https://x.test/h)'];
+  for (const value of spellings) {
+    const replay = JSON.stringify(sanitizeReplayEvents([{ type: 2, timestamp: 1, data: { initialOffset: { top: 0, left: 0 }, node: { type: 2, id: 1, tagName: 'div', attributes: { style: `background-image:${value}` }, childNodes: [{ type: 3, id: 2, isStyle: true, textContent: `.a{background:${value}}@\\69mport "https://x.test/i";` }] } } } as Recording['events'][number]]));
+    expect(replay).not.toMatch(/(?<![\w-])(?:-webkit-)?image(?:-set)?\s*\(|x\.test/i);
+  }
+  // Escapes of non-letters keep their meaning, as in utility class names.
+  const kept = sanitizeReplayEvents([{ type: 2, timestamp: 1, data: { initialOffset: { top: 0, left: 0 }, node: { type: 2, id: 1, tagName: 'style', attributes: {}, childNodes: [{ type: 3, id: 2, isStyle: true, textContent: '.md\\:flex,.\\31 0{content:"\\201C"}' }] } } } as Recording['events'][number]]);
+  expect(JSON.stringify(kept)).toContain('.md\\\\:flex,.\\\\31 0{content:\\"\\\\201C\\"}');
+  const exported = createExport(recording, { ...selection, element: { ...selection.element, styles: { ...selection.element.styles, filter: 'url("https://x.test/j")' } }, overrides: { 'background-image': spellings.join(', ') } }, 'json', { styles: true, animations: true, states: true, interactions: true, structure: true });
+  expect(exported).not.toContain('x.test');
+  expect(JSON.parse(exported).styles.filter).toBe('url(omitted)');
+});

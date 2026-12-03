@@ -65,7 +65,7 @@ export function captureStructure(root: Element, getNodeId: (element: Element) =>
   let visited = 0;
   let textBudget = 8000;
   const layout = structureStyleProperties();
-  // Structure evidence never carries a resource address; the property keeps its other values (gradients, sizes).
+  // Structure evidence never carries a resource address (url(), image-set strings); other values (gradients, sizes) stay.
   const value = (property: string, computed: CSSStyleDeclaration) => {
     const read = replaceCssUrls(computed.getPropertyValue(property), () => false, 'url(omitted)');
     return /[\\\u0000-\u001f\u007f]/.test(read) || read.length > 512 ? 'omitted' : read;

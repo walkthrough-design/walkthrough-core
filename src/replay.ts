@@ -8,10 +8,19 @@ const MAX_EMBEDDED_IMAGE_BYTES = 256 * 1024;
 export const fragment = (url: string) => /^#[A-Za-z_][\w.:-]{0,127}$/.test(url);
 const rasterImage = (url: string) => url.length <= MAX_EMBEDDED_IMAGE_BYTES && /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(url);
 const offline = (url: string) => fragment(url) || rasterImage(url);
+// A CSS escape of an ASCII letter means that letter (\75 rl( and u\rl( are url(). Decoding those first lets the
+// rules below see every spelling; other escapes stay as written.
+const letters = (value: string) => value.replace(/\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|([^0-9a-fA-F\r\n\f]))/g, (match, hex: string | undefined, char: string | undefined) => {
+  const decoded = hex ? String.fromCodePoint(Math.min(parseInt(hex, 16), 0x10ffff)) : char!;
+  return /^[A-Za-z]$/.test(decoded) ? decoded : match;
+});
 /** Replaces every CSS url() whose target fails `keep`. Replay and export read URLs with this one parser. */
-export const replaceCssUrls = (value: string, keep: (url: string) => boolean, replacement: string) => value
+export const replaceCssUrls = (value: string, keep: (url: string) => boolean, replacement: string) => letters(value)
+  // image-set() and image() also load plain strings: the whole function becomes none, or an unknown (invalid) name.
+  .replace(/(?<![\w-])(?:-webkit-)?image(?:-set)?\s*\((?:[^()"'\\]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\([^()]*\))*\)/gi, 'none')
+  .replace(/(?<![\w-])(?:-webkit-)?image(?:-set)?\s*\(/gi, 'blocked-image(')
   .replace(/url\s*\((?:[^"'\\)]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')*\)/gi, match => keep(match.slice(match.indexOf('(') + 1, -1).trim().replace(/^(["'])(.*)\1$/s, '$2')) ? match : replacement);
-const remoteCss = (value: string) => replaceCssUrls(value
+const remoteCss = (value: string) => replaceCssUrls(letters(value)
   .replace(/@import\b(?:url\s*\((?:[^"'\\)]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')*\)|[^;"'\\]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')*(?:;|$)/gi, ''), offline, 'none');
 
 export function sanitizeReplayEvents(events: eventWithTime[]): eventWithTime[] {
