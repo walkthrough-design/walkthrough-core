@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import type { DeepEvidence } from '../src/component-css';
 import type { BehaviorSummary } from '../src/behavior-summary';
 import { MAX_TEXT_RESULT_BYTES, result, ToolError } from './results';
 
-const sections = z.enum(['evidence', 'structure', 'panelStructure', 'panelStates', 'panelState', 'svg', 'events', 'motion', 'gaps', 'text']);
+const sections = z.enum(['evidence', 'structure', 'panelStructure', 'panelStates', 'panelState', 'deepEvidence', 'svg', 'events', 'motion', 'gaps', 'text']);
 const offset = z.number().int().nonnegative();
 const revision = z.string().regex(/^[a-f0-9]{64}$/);
 const maxPageUnits = 32_768;
@@ -16,6 +17,11 @@ export const inspectPaging = {
   revision: revision.optional().describe('Pass the revision from the summary or the previous page. Required on continuation.'),
 };
 export const inspectPagingHelp = 'Large evidence returns a summary of omitted sections and visited panel states, with a behaviorSummary when available. Use view=page with a listed section. Concatenate page.chunk in nextOffset order and parse JSON after all chunks arrive. Keep the selection, format and include options the same, and pass the revision. For text encoding, use the concatenated text as-is.';
+export const deepCaptureIndex = z.object({
+  entries: z.array(z.object({ at: z.number(), observedAt: z.string(), rootNodeId: offset })),
+  nextOffset: offset.nullable(),
+}).optional().describe('Live component snapshots, separate from recorded interaction steps.');
+
 export const inspectPagingOutput = {
   summary: z.object({
     revision, nodeId: z.number().optional(), at: z.number().optional(),
@@ -25,6 +31,9 @@ export const inspectPagingOutput = {
     panelStates: z.array(z.object({ index: offset, at: z.number(), nodes: offset, added: offset, changed: offset, removed: offset, truncated: z.boolean(), text: z.array(z.string()).optional() })),
     omittedPanelStates: z.array(z.object({ from: z.number(), to: z.number(), count: offset, reason: z.string() })),
     omittedSections: z.array(sections),
+    deepEvidence: z.object({
+      at: z.number(), observedAt: z.string(), rootNodeId: offset, unreadableSheets: offset, omissionKinds: offset,
+    }).optional(),
     behaviorSummary: z.looseObject({ version: z.literal(1) }).optional().describe('Compact recorded state changes and references into panelStates, events and motion.'),
   }).optional(),
   page: z.object({
@@ -42,6 +51,7 @@ type Evidence = {
   structure?: unknown;
   motionTimeline?: unknown;
   behaviorSummary?: BehaviorSummary;
+  deepEvidence?: DeepEvidence;
   gaps?: unknown;
   interaction?: {
     trigger?: { element?: { nodeId?: number } };
@@ -75,11 +85,12 @@ export function inspectResult(exported: string, format: 'json' | 'prompt' | 'css
   }
 
   const interaction = evidence?.interaction;
+  const deepEvidence = evidence?.deepEvidence;
   const panelStates = interaction?.panelStates;
   const available: Partial<Record<Section, unknown>> = evidence ? {
     evidence, structure: evidence.structure, panelStructure: interaction?.structure,
     panelStates, panelState: panelStates?.states[paging.stateIndex ?? -1],
-    svg: interaction?.svg, events: interaction?.events, motion: evidence.motionTimeline,
+    deepEvidence, svg: interaction?.svg, events: interaction?.events, motion: evidence.motionTimeline,
     gaps: { recording: evidence.gaps, interaction: interaction?.gaps },
   } : { text: exported };
   const version = createHash('sha256').update(format).update(exported).digest('hex');
@@ -99,6 +110,11 @@ export function inspectResult(exported: string, format: 'json' | 'prompt' | 'css
           ...(text.length ? { text } : {}),
         };
       }) ?? [],
+      ...(deepEvidence ? { deepEvidence: {
+        at: deepEvidence.at, observedAt: deepEvidence.observedAt, rootNodeId: deepEvidence.rootNodeId,
+        unreadableSheets: deepEvidence.css.sheets.filter(sheet => !sheet.readable).length,
+        omissionKinds: deepEvidence.css.omitted.length,
+      } } : {}),
       omittedPanelStates: panelStates?.omitted ?? [], behaviorSummary: evidence?.behaviorSummary,
       omittedSections: sections.options.filter(section => section === 'panelState' ? !!panelStates?.states.length : available[section] !== undefined),
     } }, recovery, undefined, inspectBudget);
