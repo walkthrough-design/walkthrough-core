@@ -2,7 +2,8 @@ import { describe, expect, test } from 'bun:test';
 import { MAX_PANEL_STATES, MAX_PANEL_STATE_BYTES, applyPanelState } from './interaction';
 import { MAX_SVG_BYTES, MAX_SVG_NODES, MAX_SVG_VALUE } from './svg';
 import { DEEP_EVIDENCE_TAG, splitSelectors, type DeepEvidence } from './component-css';
-import { deepEvidenceAt, joinCaptureDocuments, readDeepEvidence, readReplayEvent } from './recording';
+import { deepEvidenceAt, followedStates, joinCaptureDocuments, readDeepEvidence, readFollowPayload, readReplayEvent } from './recording';
+import { DEEP_STATE_TAG, type FollowPayload } from './follow';
 import { MAX_EVENTS, MAX_STRUCTURE_NODES, adjacentStep, buildInteraction, createExport, getControlKey, getReplaySteps, readRecording, readRemix, recordingHash, parseRecording, sanitizeReplayEvents, type CapturedStructure, type ElementEvidence, type PanelEvidence, type Recording, type Remix, type Selection } from './index';
 import { MOTION_TAG, isMotionSample, motionTime, type MotionSample } from './motion';
 import { initialReplayTime, observationReplayTime } from './timeline';
@@ -773,5 +774,52 @@ describe('deep evidence', () => {
     expect(deepEvidenceAt(recording, first!.rootNodeId, 5000)).toBe(first);
     expect(deepEvidenceAt(recording, second!.rootNodeId, 2000)).toBeUndefined();
     expect(deepEvidenceAt(recording, second!.structure.nodes[1]!.nodeId, 2350)).toBe(second);
+  });
+});
+
+describe('followed component states', () => {
+  const tree = (rootNodeId: number, text: string) => ({ truncated: false, nodes: [{ nodeId: rootNodeId, parentId: null, tag: 'div', text: '', attributes: {}, styles: {} }, { nodeId: rootNodeId + 1, parentId: rootNodeId, tag: 'span', text, attributes: {}, styles: {} }] });
+  const state = (rootNodeId: number, captureAt: number, at: number, text: string): FollowPayload => ({ version: 1, kind: 'observed-state', captureAt, rootNodeId, at, after: { type: 'pointerover', nodeId: rootNodeId + 1, at: at - 5 }, structure: tree(rootNodeId, text), panels: [{ relation: 'aria-controls', targetId: 'menu', structure: tree(rootNodeId + 10, 'panel') }] });
+  const end = (rootNodeId: number, captureAt: number, at: number): FollowPayload => ({ version: 1, kind: 'end', captureAt, rootNodeId, at, reason: 'stopped', states: 2, omitted: 0 });
+  const tagged = (timestamp: number, tag: string, payload: unknown) => ({ type: 5, timestamp, data: { tag, payload } });
+
+  test('payloads are checked exactly', () => {
+    expect(readFollowPayload(state(4, 10, 20, 'A')).kind).toBe('observed-state');
+    expect(readFollowPayload(end(4, 10, 30)).kind).toBe('end');
+    const bad: unknown[] = [
+      { ...state(4, 10, 20, 'A'), cause: 'onHover handler' },
+      { ...state(4, 10, 5, 'A') },
+      { ...end(4, 10, 30), reason: 'navigated-elsewhere' },
+      { ...state(4, 10, 20, 'A'), after: { type: 'pointerover', nodeId: 5, at: 25 } },
+      { ...state(4, 10, 20, 'A'), structure: { ...tree(4, 'A'), extra: 1 } },
+      { ...state(4, 10, 20, 'A'), panels: [{ relation: 'aria-controls', targetId: 'menu', structure: tree(14, 'p'), url: 'https://x.test' }] },
+      { ...state(4, 10, 20, 'A'), structure: tree(5, 'A') },
+    ];
+    for (const item of bad) expect(() => readReplayEvent(tagged(1, DEEP_STATE_TAG, item))).toThrow();
+  });
+
+  test('states stay bound to their pick across joined documents, and old recordings have none', () => {
+    const start = 1_000_000;
+    const snapshot = (timestamp: number) => ({ type: 2, timestamp, data: { node: { id: 1, type: 0, childNodes: [] }, initialOffset: { top: 0, left: 0 } } });
+    // Two documents with the same mirror IDs and the same pick time; the first event is 250 ms after the clock start.
+    const joined = joinCaptureDocuments(start, 9000, [
+      { documentId: 'doc-a', sequence: 0, events: [snapshot(start + 250), tagged(start + 400, DEEP_STATE_TAG, state(4, 400, 500, 'A')), tagged(start + 600, DEEP_STATE_TAG, state(4, 400, 600, 'B')), tagged(start + 700, DEEP_STATE_TAG, end(4, 400, 700))], observations: [] },
+      { documentId: 'doc-b', sequence: 1, events: [snapshot(start + 2000), tagged(start + 2600, DEEP_STATE_TAG, state(4, 400, 2600, 'C'))], observations: [] },
+    ] as never);
+    const payloads = joined.events.filter(event => event.type === 5).map(event => (event.data as { payload: FollowPayload }).payload);
+    const [a, b, close, c] = payloads as [Extract<FollowPayload, { kind: 'observed-state' }>, Extract<FollowPayload, { kind: 'observed-state' }>, FollowPayload, Extract<FollowPayload, { kind: 'observed-state' }>];
+    expect([a.captureAt, a.at, a.after!.at, b.at, close.at]).toEqual([150, 250, 245, 350, 450]);
+    expect(a.rootNodeId).toBe(b.rootNodeId);
+    expect(c.rootNodeId).not.toBe(a.rootNodeId);
+    expect(a.structure.nodes[1]!.parentId).toBe(a.rootNodeId);
+    expect(a.after!.nodeId).toBe(a.structure.nodes[1]!.nodeId);
+    expect(a.panels[0]!.structure.nodes[0]!.nodeId).not.toBe(c.panels[0]!.structure.nodes[0]!.nodeId);
+    const recording = { events: joined.events };
+    const picked = followedStates(recording, { at: 150, rootNodeId: a.rootNodeId });
+    expect(picked.states.map(item => item.structure.nodes[1]!.text)).toEqual(['A', 'B']);
+    expect(picked.end).toMatchObject({ reason: 'stopped', at: 450 });
+    // The second document's root is a different node: it never joins the first pick.
+    expect(followedStates(recording, { at: 150, rootNodeId: c.rootNodeId }).states.map(item => item.structure.nodes[1]!.text)).toEqual(['C']);
+    expect(followedStates({ events: [snapshot(start) as never] }, { at: 150, rootNodeId: 1 })).toEqual({ states: [], end: undefined });
   });
 });

@@ -114,6 +114,7 @@ export * from './replay';
 export * from './interaction';
 export * from './svg';
 export * from './component-css';
+export * from './follow';
 export * from './observer';
 export * from './timeline';
 export * from './motion';
