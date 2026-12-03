@@ -5,12 +5,14 @@ const CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:;
 // Kept references never leave the document: a same-document fragment, or a small base64 raster image. Escaped
 // text never matches, so CSS escapes cannot spell an external URL.
 const MAX_EMBEDDED_IMAGE_BYTES = 256 * 1024;
-const fragment = (url: string) => /^#[A-Za-z_][\w.:-]{0,127}$/.test(url);
+export const fragment = (url: string) => /^#[A-Za-z_][\w.:-]{0,127}$/.test(url);
 const rasterImage = (url: string) => url.length <= MAX_EMBEDDED_IMAGE_BYTES && /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(url);
 const offline = (url: string) => fragment(url) || rasterImage(url);
-const remoteCss = (value: string) => value
-  .replace(/@import\b(?:url\s*\((?:[^"'\\)]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')*\)|[^;"'\\]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')*(?:;|$)/gi, '')
-  .replace(/url\s*\((?:[^"'\\)]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')*\)/gi, match => offline(match.slice(match.indexOf('(') + 1, -1).trim().replace(/^(["'])(.*)\1$/s, '$2')) ? match : 'none');
+/** Replaces every CSS url() whose target fails `keep`. Replay and export read URLs with this one parser. */
+export const replaceCssUrls = (value: string, keep: (url: string) => boolean, replacement: string) => value
+  .replace(/url\s*\((?:[^"'\\)]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')*\)/gi, match => keep(match.slice(match.indexOf('(') + 1, -1).trim().replace(/^(["'])(.*)\1$/s, '$2')) ? match : replacement);
+const remoteCss = (value: string) => replaceCssUrls(value
+  .replace(/@import\b(?:url\s*\((?:[^"'\\)]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')*\)|[^;"'\\]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')*(?:;|$)/gi, ''), offline, 'none');
 
 export function sanitizeReplayEvents(events: eventWithTime[]): eventWithTime[] {
   const copy = structuredClone(events);

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { MAX_PANEL_STATES, MAX_PANEL_STATE_BYTES, applyPanelState } from './interaction';
+import { MAX_SVG_BYTES, MAX_SVG_NODES, MAX_SVG_VALUE } from './svg';
 import { MAX_EVENTS, MAX_STRUCTURE_NODES, adjacentStep, buildInteraction, createExport, getControlKey, getReplaySteps, readRecording, readRemix, recordingHash, parseRecording, sanitizeReplayEvents, type CapturedStructure, type ElementEvidence, type PanelEvidence, type Recording, type Remix, type Selection } from './index';
 import { MOTION_TAG, isMotionSample, motionTime, type MotionSample } from './motion';
 import { initialReplayTime, observationReplayTime } from './timeline';
@@ -588,4 +589,77 @@ test('exports add panel states, their nodes events and motion without changing t
   expect(bare.interaction.panelStates.states[0].added[0]).not.toHaveProperty('styles');
   expect(bare.interaction.panelStates.states[0].changed.find((item: { nodeId: number }) => item.nodeId === 31)).toBeUndefined();
   expect(JSON.parse(createExport(source, at, 'json', { ...all, structure: false })).interaction).not.toHaveProperty('panelStates');
+});
+
+// SVG children are not in the structure; they are rebuilt from the recorded rrweb DOM at each structure time.
+const el = (id: number, tagName: string, attributes: Record<string, string> = {}, childNodes: unknown[] = []) => ({ type: 2, id, tagName, attributes, childNodes, isSVG: true }) as never;
+const svgPanel = (text: string): CapturedStructure => ({ truncated: false, styleSet: 2, nodes: [node(21, null, 'div', text, [50, 60], { attributes: { id: 'products-panel' } }), node(50, 21, 'svg', ''), node(60, 21, 'svg', '')] });
+const svgMutation = (at: number, data: Record<string, unknown>) => ({ type: 3, timestamp: 1000 + at, data: { source: 0, texts: [], attributes: [], removes: [], adds: [], ...data } }) as unknown as Recording['events'][number];
+const svgRecording: Recording = { ...recording, events: [
+  recording.events[0]!,
+  { type: 2, timestamp: 1001, data: { initialOffset: { top: 0, left: 0 }, node: { type: 0, id: 1, childNodes: [{ type: 2, id: 2, tagName: 'html', attributes: {}, childNodes: [{ type: 2, id: 5, tagName: 'body', attributes: {}, childNodes: [
+    { type: 2, id: 21, tagName: 'div', attributes: { id: 'products-panel' }, childNodes: [
+      el(50, 'svg', { viewBox: '0 0 24 24', onload: 'alert(1)' }, [el(51, 'defs', {}, [el(52, 'lineargradient', { id: 'g' }, [el(53, 'stop', { offset: '0', 'stop-color': 'red' })])]), el(54, 'path', { d: 'M0', fill: 'url(#g)' })]),
+      el(60, 'svg', { viewBox: '0 0 16 16' }, [
+        el(61, 'use', { href: '#icon' }),
+        el(62, 'animate', { attributeName: 'href', to: 'https://x.test/a.svg#i' }),
+        el(63, 'foreignobject', {}, [{ type: 2, id: 64, tagName: 'script', attributes: {}, childNodes: [] }]),
+        el(65, 'path', { d: 'M5', fill: 'url(https://x.test/p.svg#a)' }),
+        el(66, 'path', { d: 'M6', fill: 'u\\72l(https://x.test/e)', stroke: 'url(#secret)' }),
+      ]),
+    ] },
+    el(70, 'svg', { style: 'display:none' }, [el(71, 'symbol', { id: 'icon', viewBox: '0 0 8 8' }, [el(72, 'path', { d: 'S' })])]),
+    { type: 2, id: 90, tagName: 'div', attributes: { class: 'rr-block' }, childNodes: [el(91, 'lineargradient', { id: 'secret' })] },
+  ] }] }] } } },
+  // 100 ms: d changes, a circle is inserted before the path, a stop is replaced, and id 61 is removed then reused by a rect.
+  svgMutation(100, { attributes: [{ id: 54, attributes: { d: 'M1' } }], removes: [{ parentId: 52, id: 53 }, { parentId: 60, id: 61 }], adds: [{ parentId: 50, nextId: 54, node: el(55, 'circle', { r: '2' }) }, { parentId: 52, nextId: null, node: el(56, 'stop', { offset: '1' }) }, { parentId: 60, nextId: 62, node: el(61, 'rect', { width: '4' }) }] }),
+  // 200 ms: a child is listed before its parent in one mutation.
+  svgMutation(200, { attributes: [{ id: 54, attributes: { d: 'M2' } }], adds: [{ parentId: 57, nextId: null, node: el(58, 'path', { d: 'G' }) }, { parentId: 50, nextId: null, node: el(57, 'g') }] }),
+  // 400 ms: after the last structure; must not leak into any exported state.
+  svgMutation(400, { attributes: [{ id: 54, attributes: { d: 'M3' } }] }),
+], observations: [
+  { at: 0, trigger: 'pointerover', element: trigger },
+  openWith(50, svgPanel('a')), openWith(150, svgPanel('b')), openWith(250, svgPanel('c')),
+  { at: 300, trigger: 'state-change', element: trigger },
+] };
+
+test('svg children are rebuilt from the recorded DOM at each structure time, static and same-document only', () => {
+  expect(readRecording(svgRecording)).toBe(svgRecording);
+  const context = buildInteraction(svgRecording, { ...interactionSelection, at: 60 })!;
+  const svg = context.svg!;
+  const shape = svg.subtrees.map(item => [item.at, item.rootId, item.referencedFrom, item.nodes.map(node => [node.nodeId, node.tag, node.attributes])]);
+  expect(shape).toEqual([
+    [50, 50, undefined, [[50, 'svg', { viewBox: '0 0 24 24' }], [51, 'defs', {}], [52, 'lineargradient', { id: 'g' }], [53, 'stop', { offset: '0', 'stop-color': 'red' }], [54, 'path', { d: 'M0', fill: 'url(#g)' }]]],
+    [50, 60, undefined, [[60, 'svg', { viewBox: '0 0 16 16' }], [61, 'use', { href: '#icon' }], [65, 'path', { d: 'M5' }], [66, 'path', { d: 'M6', stroke: 'url(#secret)' }]]],
+    [50, 71, 60, [[71, 'symbol', { id: 'icon', viewBox: '0 0 8 8' }], [72, 'path', { d: 'S' }]]],
+    [150, 50, undefined, [[50, 'svg', { viewBox: '0 0 24 24' }], [51, 'defs', {}], [52, 'lineargradient', { id: 'g' }], [56, 'stop', { offset: '1' }], [55, 'circle', { r: '2' }], [54, 'path', { d: 'M1', fill: 'url(#g)' }]]],
+    [150, 60, undefined, [[60, 'svg', { viewBox: '0 0 16 16' }], [61, 'rect', { width: '4' }], [65, 'path', { d: 'M5' }], [66, 'path', { d: 'M6', stroke: 'url(#secret)' }]]],
+    [250, 50, undefined, [[50, 'svg', { viewBox: '0 0 24 24' }], [51, 'defs', {}], [52, 'lineargradient', { id: 'g' }], [56, 'stop', { offset: '1' }], [55, 'circle', { r: '2' }], [54, 'path', { d: 'M2', fill: 'url(#g)' }], [57, 'g', {}], [58, 'path', { d: 'G' }]]],
+  ]);
+  expect(svg.subtrees.find(item => item.rootId === 50 && item.at === 150)!.nodes.find(node => node.nodeId === 55)!.parentId).toBe(50);
+  expect(svg).toMatchObject({ provenance: 'recorded-dom', omitted: [], dropped: { animations: 2, elements: 2, values: 4 } });
+  expect(context.gaps).toContain('2 SVG animation element(s) (animate, set, animateTransform, animateMotion) are not exported; shapes carry their recorded attributes, not animated values.');
+  expect(context.gaps).toContain('4 SVG attribute value(s) were removed: they reference outside the document or contain escapes or control characters.');
+  expect(context.gaps.some(gap => gap.includes('earlier recorder'))).toBe(false);
+  const options = { styles: true, animations: true, states: true, interactions: true, structure: true };
+  const json = createExport(svgRecording, { ...interactionSelection, at: 60 }, 'json', options);
+  for (const leak of ['x.test', 'M3', 'alert', 'onload', '"script"', 'foreignobject', 'attributeName', '"secret"']) expect(json).not.toContain(leak);
+  expect(JSON.parse(json).interaction.svg.subtrees).toHaveLength(6);
+  const geometry = JSON.parse(createExport(svgRecording, { ...interactionSelection, at: 60 }, 'json', { ...options, styles: false })).interaction.svg.subtrees[0].nodes;
+  expect(geometry.at(-1).attributes).toEqual({ d: 'M0' });
+  expect(JSON.parse(createExport(svgRecording, { ...interactionSelection, at: 60 }, 'json', { ...options, structure: false })).interaction.svg).toBeUndefined();
+  // Structures from an earlier recorder say which computed styles they never recorded.
+  const old = buildInteraction({ ...svgRecording, observations: svgRecording.observations.map(item => item.panel?.structure ? { ...item, panel: { ...item.panel, structure: { ...item.panel.structure, styleSet: undefined } } } : item) }, { ...interactionSelection, at: 60 })!;
+  expect(old.gaps).toContain('This structure comes from an earlier recorder: opacity, transform, background-image, backdrop-filter, overflow-x/-y, z-index, top/right/bottom/left and object-fit were not recorded for its nodes; their values are unknown, not none.');
+});
+
+test('svg recovery stays within its node and byte bounds and names what it left out', () => {
+  const big = (id: number) => el(id, 'svg', {}, Array.from({ length: 300 }, (_, index) => el(id * 1000 + index, 'path', { d: `M${index}` })));
+  const bounded: Recording = { ...svgRecording, events: [svgRecording.events[0]!, { type: 2, timestamp: 1001, data: { initialOffset: { top: 0, left: 0 }, node: { type: 0, id: 1, childNodes: [{ type: 2, id: 21, tagName: 'div', attributes: {}, childNodes: [big(50), big(60), el(70, 'svg', {}, [el(71, 'path', { d: 'x'.repeat(MAX_SVG_VALUE + 1) })])] }] } } }],
+    observations: [{ at: 0, trigger: 'pointerover', element: trigger }, openWith(50, { ...svgPanel('a'), nodes: [node(21, null, 'div', 'a', [50, 60, 70]), node(50, 21, 'svg', ''), node(60, 21, 'svg', ''), node(70, 21, 'svg', '')] }), { at: 300, trigger: 'state-change', element: trigger }] };
+  const svg = buildInteraction(bounded, { ...interactionSelection, at: 60 })!.svg!;
+  expect(svg.subtrees.map(item => item.rootId)).toEqual([50]);
+  expect(svg.subtrees[0]!.nodes.length).toBeLessThanOrEqual(MAX_SVG_NODES);
+  expect(JSON.stringify(svg.subtrees).length).toBeLessThanOrEqual(MAX_SVG_BYTES);
+  expect(svg.omitted).toEqual([{ from: 50, to: 50, count: 1, reason: 'node-limit' }, { from: 50, to: 50, count: 1, reason: 'value-limit' }]);
 });

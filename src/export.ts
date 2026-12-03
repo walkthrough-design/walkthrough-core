@@ -1,5 +1,6 @@
 import { DEFAULT_AGENT_INSTRUCTIONS, buildInteraction, type AgentBrief, type ElementEvidence, type ExportFormat, type ExportOptions, type Recording, type Selection } from './index';
 import { MOTION_TAG, isMotionSample, type MotionSample } from './motion';
+import { SVG_PAINT } from './svg';
 
 const safeProperty = (property: string) => /^(--[a-zA-Z0-9_-]+|[a-z][a-z0-9-]*)$/.test(property);
 const cssValue = (value: string) => value.replace(/url\s*\([^)]*\)/gi, 'none').replace(/[{};\r\n]/g, ' ').replace(/<\/style/gi, '');
@@ -42,7 +43,9 @@ export function createExport(recording: Recording, selection: Selection, format:
     const values = { ...node.styles, ...editsFor(node) };
     return { nodeId: node.nodeId, parentId: node.parentId, tag: node.tag, text: node.text, ...(node.content ? { content: node.content } : {}), attributes: semantic(node.attributes), cssClass: node.nodeId === element.nodeId ? 'captured-element' : `interaction-node-${node.nodeId}`, ...(options.styles ? { styles: Object.fromEntries(Object.entries(values).filter(([key]) => !isMotion(key))) } : {}), ...(options.animations ? { motionStyles: Object.fromEntries(Object.entries(values).filter(([key]) => isMotion(key))) } : {}) };
   };
-  const structureData = (structure: NonNullable<Selection['structure']>) => ({ truncated: structure.truncated, nodes: structure.nodes.map(nodeData) });
+  const structureData = (structure: NonNullable<Selection['structure']>) => ({ truncated: structure.truncated, ...(structure.styleSet ? { styleSet: structure.styleSet } : {}), nodes: structure.nodes.map(nodeData) });
+  // Paint attributes are styles: without the styles option only the geometry stays.
+  const svgData = (svg: NonNullable<NonNullable<typeof context>['svg']>) => ({ ...svg, subtrees: svg.subtrees.map(item => ({ ...item, nodes: item.nodes.map(node => ({ ...node, attributes: options.styles ? node.attributes : Object.fromEntries(Object.entries(node.attributes).filter(([name]) => !SVG_PAINT.includes(name))) })) })) });
   const stateIds = context?.panelStates?.states.flatMap(state => state.added.map(node => node.nodeId)) ?? [];
   const allowed = (key: string) => isMotion(key) ? options.animations : options.styles;
   const panelStatesData = (states: NonNullable<NonNullable<typeof context>['panelStates']>) => ({
@@ -78,6 +81,7 @@ export function createExport(recording: Recording, selection: Selection, format:
       ...structureData(context.panel.structure),
     } } : {}),
     ...(includeStructure && context.panel.structure && context.panelStates ? { panelStates: panelStatesData(context.panelStates) } : {}),
+    ...(includeStructure && context.panel.structure && context.svg ? { svg: svgData(context.svg) } : {}),
     ...(options.states ? { checkpoints: context.checkpoints.map(item => ({ at: item.at, state: item.state, trigger: evidence(item.element), ...(item.panel ? { panel: evidence(item.panel) } : {}) })) } : {}),
     ...(options.interactions ? { events: context.events.map(eventData) } : {}),
     gaps: [...context.gaps, viewportGap],

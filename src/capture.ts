@@ -1,4 +1,5 @@
-import { CONTROL_KEYS, MAX_STRUCTURE_NODES, SEMANTIC_ATTRIBUTES, STYLE_PROPERTIES, type CapturedStructure, type ControlKey, type ElementEvidence, type PanelEvidence } from './index';
+import { CONTROL_KEYS, MAX_STRUCTURE_NODES, SEMANTIC_ATTRIBUTES, STRUCTURE_STYLE_SET, STYLE_PROPERTIES, type CapturedStructure, type ControlKey, type ElementEvidence, type PanelEvidence } from './index';
+import { replaceCssUrls } from './replay';
 
 const PRIVATE = '.rr-mask,.rr-block,[data-private],[data-walkthrough-block]';
 const FIELDS = 'input,textarea,select,[contenteditable]';
@@ -54,20 +55,28 @@ export function captureElement(element: Element, nodeId: number): ElementEvidenc
   return { nodeId, tag, selector: `${tag}${id || classes}`, label, styles, states, animations, attributes: attributes(element), rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } };
 }
 
+/** The computed properties a structure node records, for STRUCTURE_STYLE_SET. Older recorders left out the last ten, and opacity and transform. */
+export const structureStyleProperties = () => [...STYLE_PROPERTIES.filter(property => !/^(animation|transition)-/.test(property)), 'background-image', 'backdrop-filter', 'overflow-x', 'overflow-y', 'z-index', 'top', 'right', 'bottom', 'left', 'object-fit'];
+
 export function captureStructure(root: Element, getNodeId: (element: Element) => number): CapturedStructure {
-  const result: CapturedStructure = { nodes: [], truncated: false };
+  const result: CapturedStructure = { nodes: [], truncated: false, styleSet: STRUCTURE_STYLE_SET };
   const win = root.ownerDocument.defaultView;
   if (!win || root.closest(PRIVATE)) return result;
   let visited = 0;
   let textBudget = 8000;
-  const layout = STYLE_PROPERTIES.filter(property => !/^(animation|transition)-/.test(property) && property !== 'opacity' && property !== 'transform');
+  const layout = structureStyleProperties();
+  // Structure evidence never carries a resource address; the property keeps its other values (gradients, sizes).
+  const value = (property: string, computed: CSSStyleDeclaration) => {
+    const read = replaceCssUrls(computed.getPropertyValue(property), () => false, 'url(omitted)');
+    return /[\\\u0000-\u001f\u007f]/.test(read) || read.length > 512 ? 'omitted' : read;
+  };
   function walk(element: Element, parentId: number | null, depth: number) {
     if (result.nodes.length >= MAX_STRUCTURE_NODES || depth > 12 || ++visited > 1000) { result.truncated = true; return; }
     if (element.matches('script,style,noscript,iframe,object,embed,base,meta,link') || element.closest(PRIVATE)) return;
     const nodeId = getNodeId(element);
     if (nodeId < 0) { result.truncated = true; return; }
     const computed = win!.getComputedStyle(element);
-    const node = { nodeId, parentId, tag: element.tagName.toLowerCase(), text: '', content: [] as NonNullable<CapturedStructure['nodes'][number]['content']>, attributes: attributes(element), styles: Object.fromEntries(layout.map(property => [property, computed.getPropertyValue(property)])) };
+    const node = { nodeId, parentId, tag: element.tagName.toLowerCase(), text: '', content: [] as NonNullable<CapturedStructure['nodes'][number]['content']>, attributes: attributes(element), styles: Object.fromEntries(layout.map(property => [property, value(property, computed)])) };
     result.nodes.push(node);
     let textLength = 0;
     function appendText(value: string) {
