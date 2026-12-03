@@ -1,0 +1,36 @@
+# MCP inspection paging
+
+Both stdio and hosted MCP use `inspect_interaction`. Start with the same recording and node arguments as before. Use `file` on stdio and `recordingId` on hosted MCP. Keep `nodeId`, `at`, and any local `format`, `include`, or brief fields constant while reading pages. Times are elapsed recording milliseconds.
+
+| Input | Behavior |
+| --- | --- |
+| Default or `view: "full"` | Returns the existing full reply if it fits. If it exceeds the limit, returns a summary with the sections available by page. |
+| `view: "summary"` | Returns the revision, available node IDs and checkpoints, every retained panel state header, and explicit omitted sections and panel-state ranges. State headers include counts and up to three short text excerpts when available. The optional `behaviorSummary` is included directly in the summary and in full JSON `evidence`. It includes zero-based delta, event and motion sample references and a projection of one actual first-delta node. |
+| `view: "page"` | Requires a section from `summary.omittedSections`. Requires a zero-based `stateIndex` for `panelState`. Returns exact slices of that section. |
+| `offset` / `limit` | Start at `offset: 0`. Use the returned `nextOffset` for the next call. The default limit is 16,384 UTF-16 code units and the maximum is 32,768. Boundaries preserve surrogate pairs. |
+| `revision` | Reuse the revision from the summary or last page. It is required for continuation and checked against the current export. A changed export returns `STALE_INSPECTION`. Start a new read and discard the earlier chunks. |
+
+Available section names depend on the evidence. With JSON format, `evidence` is the complete export. The narrower sections are `structure`, `panelStructure`, `panelStates`, one indexed `panelState`, `svg` (recorded geometry at panel structure times, with its own dropped counts and omitted ranges), `events`, `motion`, and `gaps`. A large local CSS or prompt result is paged as `text`. `panelStates` includes the producer's exact `omitted` ranges and counts. State data inside the omitted ranges cannot be recovered by paging.
+
+Read the response object from `structuredContent` or from the first text block. A page's `chunk` is a slice of serialized section data. Individual chunks can end inside an object, string, or escape sequence. Concatenate the decoded chunk strings in order. Only parse JSON after `nextOffset` becomes `null`. For `encoding: "text"`, use the joined string directly. This also works when one node or style value spans multiple pages.
+
+```js
+// call(args) invokes inspect_interaction and returns its decoded result object.
+const base = { recordingId: "recording-id", nodeId: 6, at: 750 };
+const { summary } = await call({ ...base, view: "summary" });
+const chunks = [];
+let offset = 0;
+do {
+  const { page } = await call({
+    ...base, view: "page", section: "panelStates",
+    revision: summary.revision, offset,
+  });
+  chunks.push(page.chunk);
+  offset = page.nextOffset;
+} while (offset !== null);
+const panelStates = JSON.parse(chunks.join(""));
+```
+
+The 512 KiB result ceiling includes both structured data and the text copy. Inspection reserves additional room for JSON-RPC framing. Each page goes through the same protected recording lookup as a full call. Recording content remains untrusted reference data.
+
+The behavior summary lists observed changes and their timing. Its motion references point to samples in the interval from a panel state to the next state or interaction end, capped at three tracks per row. A separate list links up to four trigger or panel tracks seen in the observed interval. Use the exact paged sections for complete data. A timing link does not establish a source event handler.
