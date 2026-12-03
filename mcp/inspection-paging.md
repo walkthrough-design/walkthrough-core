@@ -40,3 +40,7 @@ The behavior summary lists observed changes and their timing. Its motion referen
 `get_recording_steps` can also return a `deepCaptures` index with the picked `rootNodeId`, recording time `at`, and fresh UTC `observedAt`. The tool applies the input offset and limit independently to steps and captures. Read `deepCaptures.nextOffset` to continue that list, even when there are no more interaction steps. The index is unaffected by the step query.
 
 Pass `rootNodeId` as `nodeId` and the capture's `at` to `inspect_interaction`. The complete JSON or prompt includes the live structure and CSS when structure, styles, states and animations are all included. The snapshot stays separate from the recorded behavior summary. For JSON paging, the `deepEvidence` section includes the exact CSS omissions and sheet readability flags. Its summary gives small counts and time metadata. Asset tokens are inert references and carry no resource URLs or bytes.
+
+## States observed after the pick
+
+The `deepEvidence` section is the snapshot at its recorded `at`. When enabled, the separate `followedStates` section contains later observed structures of that picked root and its linked panels. Each optional `after` refers to a nearby observed input. It carries no causal claim. Use the `end` reason and omitted count to understand how the observation stopped. A missing end leaves the reason and final count unknown. The named section uses the same cursor and response cap as the snapshot.

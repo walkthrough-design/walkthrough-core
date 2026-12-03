@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import type { FollowEnd, FollowState } from '../src/follow';
 import type { DeepEvidence } from '../src/component-css';
 import type { BehaviorSummary } from '../src/behavior-summary';
 import { MAX_TEXT_RESULT_BYTES, result, ToolError } from './results';
 
-const sections = z.enum(['evidence', 'structure', 'panelStructure', 'panelStates', 'panelState', 'deepEvidence', 'svg', 'events', 'motion', 'gaps', 'text']);
+const sections = z.enum(['evidence', 'structure', 'panelStructure', 'panelStates', 'panelState', 'deepEvidence', 'followedStates', 'svg', 'events', 'motion', 'gaps', 'text']);
 const offset = z.number().int().nonnegative();
 const revision = z.string().regex(/^[a-f0-9]{64}$/);
 const maxPageUnits = 32_768;
@@ -34,6 +35,7 @@ export const inspectPagingOutput = {
     deepEvidence: z.object({
       at: z.number(), observedAt: z.string(), rootNodeId: offset, unreadableSheets: offset, omissionKinds: offset,
     }).optional(),
+    followedStates: z.object({ states: offset, omitted: offset.optional(), endAt: z.number().optional(), reason: z.string().optional() }).optional(),
     behaviorSummary: z.looseObject({ version: z.literal(1) }).optional().describe('Compact recorded state changes and references into panelStates, events and motion.'),
   }).optional(),
   page: z.object({
@@ -52,6 +54,7 @@ type Evidence = {
   motionTimeline?: unknown;
   behaviorSummary?: BehaviorSummary;
   deepEvidence?: DeepEvidence;
+  followedStates?: { states: FollowState[]; end?: FollowEnd };
   gaps?: unknown;
   interaction?: {
     trigger?: { element?: { nodeId?: number } };
@@ -86,11 +89,12 @@ export function inspectResult(exported: string, format: 'json' | 'prompt' | 'css
 
   const interaction = evidence?.interaction;
   const deepEvidence = evidence?.deepEvidence;
+  const followed = evidence?.followedStates;
   const panelStates = interaction?.panelStates;
   const available: Partial<Record<Section, unknown>> = evidence ? {
     evidence, structure: evidence.structure, panelStructure: interaction?.structure,
     panelStates, panelState: panelStates?.states[paging.stateIndex ?? -1],
-    deepEvidence, svg: interaction?.svg, events: interaction?.events, motion: evidence.motionTimeline,
+    deepEvidence, followedStates: followed, svg: interaction?.svg, events: interaction?.events, motion: evidence.motionTimeline,
     gaps: { recording: evidence.gaps, interaction: interaction?.gaps },
   } : { text: exported };
   const version = createHash('sha256').update(format).update(exported).digest('hex');
@@ -114,6 +118,9 @@ export function inspectResult(exported: string, format: 'json' | 'prompt' | 'css
         at: deepEvidence.at, observedAt: deepEvidence.observedAt, rootNodeId: deepEvidence.rootNodeId,
         unreadableSheets: deepEvidence.css.sheets.filter(sheet => !sheet.readable).length,
         omissionKinds: deepEvidence.css.omitted.length,
+      } } : {}),
+      ...(followed ? { followedStates: {
+        states: followed.states.length, omitted: followed.end?.omitted, endAt: followed.end?.at, reason: followed.end?.reason,
       } } : {}),
       omittedPanelStates: panelStates?.omitted ?? [], behaviorSummary: evidence?.behaviorSummary,
       omittedSections: sections.options.filter(section => section === 'panelState' ? !!panelStates?.states.length : available[section] !== undefined),
