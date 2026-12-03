@@ -7,6 +7,10 @@ export const MAX_COMPONENT_KEYFRAMES = 32;
 export const MAX_COMPONENT_PSEUDO = 64;
 export const MAX_COMPONENT_ANIMATIONS = 64;
 export const MAX_COMPONENT_PROPERTIES = 128;
+export const MAX_COMPONENT_SHEETS = 200;
+// Room kept for the sheet list and omissions, so the whole envelope stays within MAX_COMPONENT_CSS_BYTES.
+const ENVELOPE_RESERVE = 16_000;
+const utf8 = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
 
 const PRIVATE = '.rr-mask,.rr-block,[data-private],[data-walkthrough-block]';
 const FIELDS = 'input,textarea,select,[contenteditable]';
@@ -63,18 +67,34 @@ export function collectComponentCss(root: Element, getNodeId: (element: Element)
 
   let nextRef = 1;
   const value = (raw: string, source: ComponentAssetRef['source'], kind: ComponentAssetRef['kind']) => {
-    if (/[\\\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(raw) || raw.length > 2048) { omit('value', 'escape, control character or over 2048 characters'); return 'omitted'; }
-    return replaceCssUrls(raw, fragment, url => {
+    if (/[\\\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(raw)) { omit('value', 'escape or control character'); return 'omitted'; }
+    // Length is checked after URLs become tokens, so an inline image is a ref, not a dropped value.
+    const tokenized = replaceCssUrls(raw, fragment, url => {
       let parsed: URL | undefined;
       try { parsed = new URL(url, doc.baseURI); } catch { /* not a URL */ }
       // A query can carry user or session data: such a URL is omitted, not stripped to some other resource.
-      if (!parsed || parsed.search || !['http:', 'https:', 'data:', 'blob:'].includes(parsed.protocol)) return 'url(omitted)';
+      if (!parsed || parsed.search || !['http:', 'https:', 'data:', 'blob:'].includes(parsed.protocol)) { omit('value', 'url with a query or an unsupported scheme'); return 'url(omitted)'; }
       const ref = `a${nextRef++}`;
       const urlClass = parsed.protocol === 'data:' ? 'data' : parsed.protocol === 'blob:' ? 'blob' : parsed.origin === win.location.origin ? 'same-origin' : 'cross-origin';
       css.refs.push({ ref, kind, source, urlClass });
       candidates.set(ref, parsed.href);
       return `url(asset:${ref})`;
     });
+    if (tokenized.length > 2048) { omit('value', 'over 2048 characters'); return 'omitted'; }
+    return tokenized;
+  };
+  // Refs made for an entry that a bound then rejects are removed again, with their candidate URLs.
+  const rollback = (refCount: number) => { for (const { ref } of css.refs.splice(refCount)) candidates.delete(ref); };
+  // Every entry and the refs it creates count, in UTF-8 bytes, against one budget for the whole envelope.
+  let bytes = 0;
+  const add = <T>(list: T[], kind: ComponentCss['omitted'][number]['kind'], build: () => T) => {
+    const refCount = css.refs.length;
+    const entry = build();
+    const size = utf8(entry) + utf8(css.refs.slice(refCount));
+    if (bytes + size > MAX_COMPONENT_CSS_BYTES - ENVELOPE_RESERVE) { rollback(refCount); omit(kind, `over the ${MAX_COMPONENT_CSS_BYTES}-byte budget`); return false; }
+    bytes += size;
+    list.push(entry);
+    return true;
   };
   const declarations = (style: CSSStyleDeclaration, source: ComponentAssetRef['source'], kind: ComponentAssetRef['kind'] = 'image') => {
     const result: Record<string, string> = {};
@@ -93,10 +113,10 @@ export function collectComponentCss(root: Element, getNodeId: (element: Element)
     for (const sheet of shadow.styleSheets) sheets.push([sheet, 'shadow']);
     for (const sheet of shadow.adoptedStyleSheets ?? []) sheets.push([sheet, 'shadow']);
   }
-  const keyframes = new Map<string, ComponentKeyframes>();
+  const keyframes = new Map<string, [CSSKeyframesRule, CssCondition[]]>();
   const fontFaces: [string, CSSFontFaceRule, CssCondition[]][] = [];
   const propertyRules = new Map<string, CSSRule>();
-  let ruleId = 0, bytes = 0;
+  let ruleId = 0;
   const matchRule = (rule: CSSStyleRule, conditions: CssCondition[]) => {
     const id = ruleId++;
     for (const selector of splitSelectors(rule.selectorText)) {
@@ -107,11 +127,7 @@ export function collectComponentCss(root: Element, getNodeId: (element: Element)
       try { matched = nodes.filter(([element]) => element.matches(bare)).map(([, nodeId]) => nodeId); } catch { continue; }
       if (!matched.length) continue;
       if (css.rules.length >= MAX_COMPONENT_RULES) { omit('rules', `over ${MAX_COMPONENT_RULES} matched rules`); continue; }
-      const entry: ComponentRule = { ruleId: id, selector, conditions, nodeIds: matched, ...(pseudo ? { pseudo: `::${pseudo}` } : {}), states, declarations: declarations(rule.style, { ruleId: id, ...(pseudo ? { pseudo: `::${pseudo}` } : {}) }) };
-      const size = JSON.stringify(entry).length;
-      if (bytes + size > MAX_COMPONENT_CSS_BYTES) { omit('rules', `over the ${MAX_COMPONENT_CSS_BYTES}-byte budget`); continue; }
-      bytes += size;
-      css.rules.push(entry);
+      add(css.rules, 'rules', (): ComponentRule => ({ ruleId: id, selector, conditions, nodeIds: matched, ...(pseudo ? { pseudo: `::${pseudo}` } : {}), states, declarations: declarations(rule.style, { ruleId: id, ...(pseudo ? { pseudo: `::${pseudo}` } : {}) }) }));
     }
     // Nested style rules need the parent selector resolved; they are counted, not guessed.
     if (rule.cssRules?.length) for (let index = 0; index < rule.cssRules.length; index++) omit('nested', 'nested style rules are not resolved');
@@ -124,17 +140,19 @@ export function collectComponentCss(root: Element, getNodeId: (element: Element)
       else if ('CSSContainerRule' in win && rule instanceof (win as unknown as { CSSContainerRule: typeof CSSRule }).CSSContainerRule) walk((rule as CSSGroupingRule).cssRules, [...conditions, `@container ${(rule as unknown as { conditionText: string }).conditionText}`]);
       else if (rule instanceof win.CSSLayerBlockRule) walk(rule.cssRules, [...conditions, `@layer ${rule.name || '(anonymous)'}`]);
       else if (rule instanceof win.CSSImportRule) { if (rule.styleSheet) readSheet(rule.styleSheet, 'linked', [...conditions, '@import']); }
-      else if (rule instanceof win.CSSKeyframesRule) { if (!keyframes.has(rule.name)) keyframes.set(rule.name, { name: rule.name, conditions, frames: [...rule.cssRules].map(frame => ({ key: (frame as CSSKeyframeRule).keyText, declarations: declarations((frame as CSSKeyframeRule).style, {}) })) }); }
+      else if (rule instanceof win.CSSKeyframesRule) { if (!keyframes.has(rule.name)) keyframes.set(rule.name, [rule, conditions]); }
       else if (rule instanceof win.CSSFontFaceRule) fontFaces.push([rule.style.getPropertyValue('font-family').replace(/^["']|["']$/g, ''), rule, conditions]);
       else if (rule.constructor.name === 'CSSPropertyRule') propertyRules.set((rule as unknown as { name: string }).name, rule);
     }
   };
+  let sheetCount = 0;
   const readSheet = (sheet: CSSStyleSheet, kind: ComponentCss['sheets'][number]['kind'], conditions: CssCondition[]) => {
-    const index = css.sheets.length;
+    const index = sheetCount++;
+    const list = (entry: ComponentCss['sheets'][number]) => { if (css.sheets.length < MAX_COMPONENT_SHEETS) css.sheets.push(entry); else omit('sheet', `over ${MAX_COMPONENT_SHEETS} stylesheets listed`); };
     let rules: CSSRuleList;
     // A cross-origin sheet without CORS throws: it is listed as unreadable, never fetched.
-    try { rules = sheet.cssRules; } catch { css.sheets.push({ index, kind, readable: false, rules: 0 }); omit('sheet', 'stylesheet not readable (cross-origin)'); return; }
-    css.sheets.push({ index, kind, readable: true, rules: rules.length });
+    try { rules = sheet.cssRules; } catch { list({ index, kind, readable: false, rules: 0 }); omit('sheet', 'stylesheet not readable (cross-origin)'); return; }
+    list({ index, kind, readable: true, rules: rules.length });
     walk(rules, conditions);
   };
   for (const [sheet, kind] of sheets) readSheet(sheet, kind, []);
@@ -152,18 +170,19 @@ export function collectComponentCss(root: Element, getNodeId: (element: Element)
     if (/^animation(-name)?$/.test(property)) for (const part of text.split(/[\s,]+/)) used.add(part);
     for (const match of text.matchAll(/var\(\s*(--[\w-]+)/g)) variables.add(match[1]!);
   }
-  for (const [name, item] of keyframes) {
+  for (const [name, [rule, conditions]] of keyframes) {
     if (!used.has(name)) continue;
-    if (css.keyframes.length >= MAX_COMPONENT_KEYFRAMES) omit('keyframes', `over ${MAX_COMPONENT_KEYFRAMES} keyframes rules`); else css.keyframes.push(item);
+    if (css.keyframes.length >= MAX_COMPONENT_KEYFRAMES) { omit('keyframes', `over ${MAX_COMPONENT_KEYFRAMES} keyframes rules`); continue; }
+    add(css.keyframes, 'keyframes', () => ({ name, conditions, frames: [...rule.cssRules].map(frame => ({ key: (frame as CSSKeyframeRule).keyText, declarations: declarations((frame as CSSKeyframeRule).style, {}) })) }));
   }
   for (const [family, rule] of fontFaces) {
     if (!families.has(family)) continue;
     const id = ruleId++;
-    css.fontFaces.push({ family, ruleId: id, declarations: declarations(rule.style, { ruleId: id }, 'font') });
+    add(css.fontFaces, 'rules', () => ({ family, ruleId: id, declarations: declarations(rule.style, { ruleId: id }, 'font') }));
   }
   for (const name of variables) {
     const rule = propertyRules.get(name) as unknown as { syntax: string; inherits: boolean; initialValue: string | null } | undefined;
-    if (rule) css.properties.push({ name, declarations: { syntax: rule.syntax, inherits: String(rule.inherits), ...(rule.initialValue === null ? {} : { 'initial-value': value(rule.initialValue, {}, 'other') }) } });
+    if (rule) add(css.properties, 'properties', () => ({ name, declarations: { syntax: rule.syntax, inherits: String(rule.inherits), ...(rule.initialValue === null ? {} : { 'initial-value': value(rule.initialValue, {}, 'other') }) } }));
   }
   // Resolved custom properties where the component reads them, and ::before/::after as rendered.
   const pseudoStyles = [...structureStyleProperties(), 'content'];
@@ -173,14 +192,14 @@ export function collectComponentCss(root: Element, getNodeId: (element: Element)
       const resolved = computed.getPropertyValue(name).trim();
       if (!resolved || css.customProperties.some(item => item.name === name && item.value === resolved)) continue;
       if (css.customProperties.length >= MAX_COMPONENT_PROPERTIES) { omit('properties', `over ${MAX_COMPONENT_PROPERTIES} custom property values`); break; }
-      css.customProperties.push({ nodeId, name, value: value(resolved, { nodeId, property: name }, 'other') });
+      add(css.customProperties, 'properties', () => ({ nodeId, name, value: value(resolved, { nodeId, property: name }, 'other') }));
     }
     if (masked(element)) continue;
     for (const pseudo of ['::before', '::after'] as const) {
       const style = win.getComputedStyle(element, pseudo);
       if (['none', 'normal'].includes(style.content)) continue;
       if (css.pseudo.length >= MAX_COMPONENT_PSEUDO) { omit('pseudo', `over ${MAX_COMPONENT_PSEUDO} pseudo-elements`); continue; }
-      css.pseudo.push({ nodeId, pseudo, content: value(style.content, { nodeId, pseudo, property: 'content' }, 'image').slice(0, 160), styles: Object.fromEntries(pseudoStyles.map(property => [property, value(style.getPropertyValue(property), { nodeId, pseudo, property }, 'image')])) });
+      add(css.pseudo, 'pseudo', () => ({ nodeId, pseudo, content: value(style.content, { nodeId, pseudo, property: 'content' }, 'image').slice(0, 160), styles: Object.fromEntries(pseudoStyles.map(property => [property, value(style.getPropertyValue(property), { nodeId, pseudo, property }, 'image')])) }));
     }
   }
   // Animations running now, including those on descendants (WAAPI, CSS animations and transitions).
@@ -192,7 +211,7 @@ export function collectComponentCss(root: Element, getNodeId: (element: Element)
     if (nodeId === undefined) continue;
     if (css.animations.length >= MAX_COMPONENT_ANIMATIONS) { omit('animations', `over ${MAX_COMPONENT_ANIMATIONS} animations`); break; }
     const timing = effect!.getTiming();
-    css.animations.push({
+    add(css.animations, 'animations', () => ({
       nodeId,
       name: ('animationName' in animation ? String(animation.animationName) : 'transitionProperty' in animation ? String(animation.transitionProperty) : animation.id) || 'animation',
       keyframes: effect!.getKeyframes().map(frame => Object.fromEntries(Object.entries(frame).filter(([key, item]) => key !== 'composite' && key !== 'computedOffset' && (typeof item === 'number' || typeof item === 'string' || item === null)).map(([key, item]) => [key, typeof item === 'string' ? value(item, { nodeId, property: key }, 'image') : item as number | null]))),
@@ -202,7 +221,7 @@ export function collectComponentCss(root: Element, getNodeId: (element: Element)
       iterations: typeof timing.iterations === 'number' && Number.isFinite(timing.iterations) ? timing.iterations : 1,
       ...(timing.iterations === Infinity ? { infinite: true as const } : {}),
       playState: animation.playState,
-    });
+    }));
   }
   return { css, candidates };
 }
