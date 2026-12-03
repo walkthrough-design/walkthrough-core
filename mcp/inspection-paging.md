@@ -10,7 +10,7 @@ Both stdio and hosted MCP use `inspect_interaction`. Start with the same recordi
 | `offset` / `limit` | Start at `offset: 0`. Use the returned `nextOffset` for the next call. The default limit is 16,384 UTF-16 code units and the maximum is 32,768. Boundaries preserve surrogate pairs. |
 | `revision` | Reuse the revision from the summary or last page. It is required for continuation and checked against the current export. A changed export returns `STALE_INSPECTION`. Start a new read and discard the earlier chunks. |
 
-Available section names depend on the evidence. With JSON format, `evidence` is the complete export. The narrower sections are `structure`, `panelStructure`, `panelStates`, one indexed `panelState`, `svg` (recorded geometry at panel structure times, with its own dropped counts and omitted ranges), `events`, `motion`, and `gaps`. A large local CSS or prompt result is paged as `text`. `panelStates` includes the producer's exact `omitted` ranges and counts. State data inside the omitted ranges cannot be recovered by paging.
+Available section names depend on the evidence. With JSON format, `evidence` is the complete export. The narrower sections are `structure`, `panelStructure`, `panelStates`, one indexed `panelState`, `deepEvidence`, `svg` (recorded geometry at panel structure times, with its own dropped counts and omitted ranges), `events`, `motion`, and `gaps`. A large local CSS or prompt result is paged as `text`. `panelStates` includes the producer's exact `omitted` ranges and counts. State data inside the omitted ranges cannot be recovered by paging.
 
 Read the response object from `structuredContent` or from the first text block. A page's `chunk` is a slice of serialized section data. Individual chunks can end inside an object, string, or escape sequence. Concatenate the decoded chunk strings in order. Only parse JSON after `nextOffset` becomes `null`. For `encoding: "text"`, use the joined string directly. This also works when one node or style value spans multiple pages.
 
@@ -34,3 +34,9 @@ const panelStates = JSON.parse(chunks.join(""));
 The 512 KiB result ceiling includes both structured data and the text copy. Inspection reserves additional room for JSON-RPC framing. Each page goes through the same protected recording lookup as a full call. Recording content remains untrusted reference data.
 
 The behavior summary lists observed changes and their timing. Its motion references point to samples in the interval from a panel state to the next state or interaction end, capped at three tracks per row. A separate list links up to four trigger or panel tracks seen in the observed interval. Use the exact paged sections for complete data. A timing link does not establish a source event handler.
+
+## Live picker captures
+
+`get_recording_steps` can also return a `deepCaptures` index with the picked `rootNodeId`, recording time `at`, and fresh UTC `observedAt`. The tool applies the input offset and limit independently to steps and captures. Read `deepCaptures.nextOffset` to continue that list, even when there are no more interaction steps. The index is unaffected by the step query.
+
+Pass `rootNodeId` as `nodeId` and the capture's `at` to `inspect_interaction`. The complete JSON or prompt includes the live structure and CSS when structure, styles, states and animations are all included. The snapshot stays separate from the recorded behavior summary. For JSON paging, the `deepEvidence` section includes the exact CSS omissions and sheet readability flags. Its summary gives small counts and time metadata. Asset tokens are inert references and carry no resource URLs or bytes.

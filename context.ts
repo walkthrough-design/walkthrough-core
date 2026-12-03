@@ -1,6 +1,6 @@
 import { readFile, stat } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
-import { MAX_RECORDING_BYTES, createExport, getReplaySteps, parseRecording, type Recording, type Selection } from './src/index';
+import { MAX_RECORDING_BYTES, createExport, getReplaySteps, listDeepEvidence, parseRecording, type Recording, type Selection } from './src/index';
 
 const help = `Usage: bun run context recording.walkthrough.json [options]
 
@@ -25,8 +25,21 @@ export function capturedSelection(recording: Recording, nodeId: number, at = rec
     const element = observation.element.nodeId === nodeId ? observation.element : observation.panel?.element.nodeId === nodeId ? observation.panel.element : undefined;
     if (element) selection = { at: observation.at, capturedAt: observation.at, element, provenance: 'captured', overrides: {} };
   }
+  const capture = listDeepEvidence(recording).reverse().find(item => item.rootNodeId === nodeId && item.at <= at);
+  if (capture && (!selection || capture.at >= selection.at)) {
+    return { at: capture.at, capturedAt: capture.at, element: capture.element, provenance: 'captured', overrides: {} };
+  }
   if (!selection) throw new Error('No captured evidence for that node at or before this time. Use the step index or export a replay selection from the Inspector.');
   return selection;
+}
+
+export function deepCapturePage(recording: Recording, offset: number, limit: number) {
+  const captures = listDeepEvidence(recording);
+  if (!captures.length) return undefined;
+  return {
+    entries: captures.slice(offset, offset + limit).map(({ at, observedAt, rootNodeId }) => ({ at, observedAt, rootNodeId })),
+    nextOffset: offset + limit < captures.length ? offset + limit : null,
+  };
 }
 
 export async function runContext(args: string[]): Promise<string> {
@@ -44,7 +57,7 @@ export async function runContext(args: string[]): Promise<string> {
   if (!Number.isFinite(at) || at < 0 || at > recording.duration) throw new Error('Time must be within the recording, in milliseconds.');
   if (values.node === undefined) {
     const steps = getReplaySteps(recording);
-    return JSON.stringify({ format: 'walkthrough-context-index', version: 1, recording: { id: recording.id, name: recording.name, source: recording.source, duration: recording.duration, complete: recording.complete }, stepCount: steps.length, truncated: steps.length > 200, steps: steps.slice(0, 200).map(step => ({ at: step.at, nodeId: step.observation.element.nodeId, panelNodeId: step.observation.panel?.element.nodeId, label: step.label })), gaps: recording.gaps }, null, 2);
+    return JSON.stringify({ format: 'walkthrough-context-index', version: 1, recording: { id: recording.id, name: recording.name, source: recording.source, duration: recording.duration, complete: recording.complete }, stepCount: steps.length, truncated: steps.length > 200, deepCaptures: deepCapturePage(recording, 0, 200), steps: steps.slice(0, 200).map(step => ({ at: step.at, nodeId: step.observation.element.nodeId, panelNodeId: step.observation.panel?.element.nodeId, label: step.label })), gaps: recording.gaps }, null, 2);
   }
   const selection = capturedSelection(recording, Number(values.node), at);
   let instructions: string | undefined;
