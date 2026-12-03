@@ -122,7 +122,14 @@ export function captureComponent(root: Element, source: SavedComponent['source']
     if (color && color !== 'transparent' && !/^rgba\([^)]*,\s*0\)$/.test(color)) { background = color; break; }
   }
   const title = nodes.find(n => /^h[1-6]$/.test(n.tag) || n.attributes.role === 'heading');
-  const caption = (title ?? nodes[0])?.content.flatMap(part => 'text' in part ? part.text.trim() : []).join(' ').trim();
+  const captionText = (node: ComponentNode | undefined): string => {
+    if (!node) return '';
+    return node.content.flatMap(part => {
+      if ('text' in part) return [part.text.trim()];
+      return [captionText(nodes[part.nodeId])];
+    }).filter(Boolean).join(' ').trim();
+  };
+  const caption = captionText(title ?? nodes[0]);
   const name = root.getAttribute('aria-label') || (caption && /[^*\s]/.test(caption) && caption.length <= 80 ? caption : '') || root.getAttribute('id') || `${root.localName} component`;
   return readComponent({ format: 'walkthrough-component', version: 1, id: crypto.randomUUID(), name: name.slice(0, 100), createdAt: new Date().toISOString(), source, width: Math.ceil(rect.width), height: Math.ceil(rect.height), background, nodes, truncated });
 }
