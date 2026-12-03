@@ -731,7 +731,7 @@ describe('deep evidence', () => {
       item => Object.assign(item.css.pseudo[0]!, extra),
       item => Object.assign(item.css.refs[0]!.source, extra),
       item => { (item.css.refs[0]!.source as Record<string, unknown>).ruleId = 'seven'; },
-      item => { (item.css.refs[0] as Record<string, unknown>).kind = 'script'; },
+      item => { (item.css.refs[0] as unknown as Record<string, unknown>).kind = 'script'; },
       item => { item.css.omitted = [{ kind: 'value', count: 1, reason: 'x', ...extra } as never]; },
     ];
     for (const change of inject) {
