@@ -1,3 +1,5 @@
+import { STRUCTURE_STYLE_SET } from './index';
+import { MAX_SVG_BYTES, MAX_SVG_NODES, MAX_SVG_VALUE, recordedSvg } from './svg';
 import type { CapturedStructure, ElementEvidence, InteractionContext, Observation, Recording, Selection, StructureNode } from './index';
 
 export const MAX_PANEL_STATES = 32;
@@ -132,12 +134,19 @@ export function buildInteraction(recording: Recording, selection: Selection): In
   const panelAt = manual?.at ?? panelSource!.at;
   // Every distinct structure observed while open, as deltas from the exported base structure.
   const states = !manual && structureSource && openStructures.length > 1 ? panelStates(structureSource, openStructures, recording.observations) : undefined;
+  // SVG children are not walked into the structure; the recorded DOM holds them at the same moment as each structure.
+  let tree = structure?.nodes ?? [];
+  const svgRequests = structure ? [{ at: manual?.at ?? structureSource!.at, rootIds: tree.filter(node => node.tag === 'svg').map(node => node.nodeId) }, ...(states?.states ?? []).map(state => {
+    tree = applyPanelState(tree, state);
+    return { at: state.at, rootIds: tree.filter(node => node.tag === 'svg').map(node => node.nodeId) };
+  })] : [];
+  const svg = svgRequests.some(request => request.rootIds.length) ? recordedSvg(recording, svgRequests) : undefined;
   const ids = new Set([trigger.element.nodeId, panelElement.nodeId, ...(structure?.nodes.map(node => node.nodeId) ?? []), ...(states?.states.flatMap(state => state.added.map(node => node.nodeId)) ?? [])]);
   const events = recording.observations.filter(item => ((item.at >= start && item.at <= end) || (item.eventAt !== undefined && item.eventAt >= start && item.eventAt <= end)) && (ids.has(item.element.nodeId) || item.key));
   const inputStart = Math.min(start, ...events.map(item => item.eventAt ?? item.at));
   const openPoint = settled ?? (opening && (history.find(item => item.at >= opening.at && item.at <= end && state(item.element) === 'open' && item.panel?.structure) ?? opening));
   const checkpoints = [before, openPoint, after].filter((item): item is Observation => !!item).map(item => ({ at: item.at, state: state(item.element), element: item.element, ...(item.panel ? { panel: item.panel.element } : {}) }));
-  const gaps = ['Observed event order does not recover original event handlers or prove causality.', 'External fonts/images and SVG/canvas shapes are not included in the structure reference; child-node animation and unvisited states may be unknown.'];
+  const gaps = ['Observed event order does not recover original event handlers or prove causality.', `External fonts/images${svg ? '' : ', SVG shapes'} and canvas are not included in the structure reference; child-node animation and unvisited states may be unknown.`];
   if (!before) gaps.push('A closed state before opening was not observed.');
   if (!opening) gaps.push('An expanded open state was not observed.');
   if (!after) gaps.push('A closed state after opening was not observed.');
@@ -145,6 +154,14 @@ export function buildInteraction(recording: Recording, selection: Selection): In
   if (states?.states.length) gaps.push(`Panel content changed ${states.states.length} time(s) while open (${states.states[0]!.at}–${states.states.at(-1)!.at} ms). panelStates lists each captured change as a delta from the previous state; observedBefore is the last hover, focus or key seen on the panel before it, a time association, not a recovered handler.`);
   for (const state of states?.states ?? []) if (state.truncated) gaps.push(`The panel state at ${state.at} ms exceeds the bounded capture; omitted nodes/text are unknown.`);
   for (const item of states?.omitted ?? []) gaps.push(`${item.count} observed panel state(s) at ${item.from}–${item.to} ms are not exported: ${item.reason === 'state-limit' ? `over ${MAX_PANEL_STATES} states` : item.reason === 'byte-budget' ? `over the ${MAX_PANEL_STATE_BYTES}-byte delta budget` : 'observed before the exported base structure'}.`);
+  if (structure && structure.styleSet !== STRUCTURE_STYLE_SET) gaps.push('This structure comes from an earlier recorder: opacity, transform, background-image, backdrop-filter, overflow-x/-y, z-index, top/right/bottom/left and object-fit were not recorded for its nodes; their values are unknown, not none.');
+  if (svg) {
+    gaps.push('SVG children are rebuilt from the recorded DOM at each structure time (svg, provenance recorded-dom): static geometry and paint attributes only.');
+    if (svg.dropped.animations) gaps.push(`${svg.dropped.animations} SVG animation element(s) (animate, set, animateTransform, animateMotion) are not exported; shapes carry their recorded attributes, not animated values.`);
+    if (svg.dropped.elements) gaps.push(`${svg.dropped.elements} other SVG element(s) (text, image, foreignObject, script and others) are not exported.`);
+    if (svg.dropped.values) gaps.push(`${svg.dropped.values} SVG attribute value(s) were removed: they reference outside the document or contain escapes or control characters.`);
+    for (const item of svg.omitted) gaps.push(`${item.count} SVG subtree(s) at ${item.from}–${item.to} ms are not exported: ${item.reason === 'node-limit' ? `over the ${MAX_SVG_NODES}-node limit` : item.reason === 'byte-budget' ? `over the ${MAX_SVG_BYTES}-byte budget` : `an attribute value exceeds ${MAX_SVG_VALUE} characters`}.`);
+  }
   if (!structure) gaps.push('Panel structure was not captured.');
   else if (structure.truncated) gaps.push('Panel structure exceeds the bounded capture; omitted nodes/text are unknown.');
   if (!events.some(item => item.key)) gaps.push('No identified control key was captured for this interval.');
@@ -155,5 +172,6 @@ export function buildInteraction(recording: Recording, selection: Selection): In
     relation: manual ? { type: 'user-selected', provenance: 'user-selected' } : { type: panelSource!.panel!.relation, targetId: panelSource!.panel!.targetId, provenance: 'captured' },
     interval: { start: inputStart, end }, checkpoints, events, gaps,
     ...(states ? { panelStates: states } : {}),
+    ...(svg ? { svg } : {}),
   };
 }

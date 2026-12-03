@@ -4,6 +4,8 @@ export type { eventWithTime } from '@rrweb/types';
 
 export const STYLE_PROPERTIES = ['display', 'visibility', 'position', 'width', 'height', 'min-width', 'max-width', 'min-height', 'max-height', 'box-sizing', 'flex-direction', 'flex-wrap', 'align-items', 'justify-content', 'grid-template-columns', 'grid-template-rows', 'color', 'background-color', 'font-family', 'font-size', 'font-weight', 'line-height', 'letter-spacing', 'text-align', 'border-radius', 'border-width', 'border-style', 'border-color', 'padding', 'margin', 'gap', 'box-shadow', 'opacity', 'transform', 'transition-property', 'transition-duration', 'transition-timing-function', 'animation-name', 'animation-duration', 'animation-timing-function'] as const;
 export const MAX_STRUCTURE_NODES = 256;
+/** Marks structures whose node styles include opacity, transforms, background-image, backdrop-filter, overflow, z-index, inset and object-fit. Without it those were not recorded. */
+export const STRUCTURE_STYLE_SET = 2;
 export const SEMANTIC_ATTRIBUTES = ['id', 'role', 'aria-controls', 'aria-owns', 'aria-expanded', 'aria-haspopup', 'aria-hidden', 'aria-labelledby', 'tabindex', 'type', 'hidden', 'open', 'data-state'] as const;
 export const CONTROL_KEYS = ['Escape', 'Enter', 'Tab', 'Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'] as const;
 export type ControlKey = typeof CONTROL_KEYS[number];
@@ -29,7 +31,7 @@ export interface StructureNode {
   attributes: Record<string, string>;
   styles: Record<string, string>;
 }
-export interface CapturedStructure { nodes: StructureNode[]; truncated: boolean }
+export interface CapturedStructure { nodes: StructureNode[]; truncated: boolean; styleSet?: typeof STRUCTURE_STYLE_SET }
 export interface PanelEvidence {
   relation: 'aria-controls' | 'aria-owns';
   targetId: string;
@@ -102,6 +104,7 @@ export interface InteractionContext {
   events: Observation[];
   gaps: string[];
   panelStates?: import('./interaction').PanelStates;
+  svg?: import('./svg').RecordedSvg;
 }
 
 export * from './capture';
@@ -109,6 +112,7 @@ export * from './recording';
 export * from './export';
 export * from './replay';
 export * from './interaction';
+export * from './svg';
 export * from './observer';
 export * from './timeline';
 export * from './motion';

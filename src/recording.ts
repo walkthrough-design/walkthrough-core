@@ -1,4 +1,4 @@
-import { CONTROL_KEYS, MAX_STRUCTURE_NODES, SEMANTIC_ATTRIBUTES, STYLE_PROPERTIES, type CaptureBatch, type CapturedStructure, type Recording, type ElementEvidence, type Observation, type Remix, type eventWithTime } from './index';
+import { CONTROL_KEYS, MAX_STRUCTURE_NODES, SEMANTIC_ATTRIBUTES, STRUCTURE_STYLE_SET, STYLE_PROPERTIES, type CaptureBatch, type CapturedStructure, type Recording, type ElementEvidence, type Observation, type Remix, type eventWithTime } from './index';
 import { validTextEdits, validTextParts } from './text';
 import { MOTION_TAG, isMotionSample, type MotionSample } from './motion';
 
@@ -14,7 +14,7 @@ function attributes(value: unknown): boolean {
   return object(value) && Object.entries(value).every(([key, item]) => (SEMANTIC_ATTRIBUTES as readonly string[]).includes(key) && typeof item === 'string' && item.length <= 256);
 }
 function structure(value: unknown): value is CapturedStructure {
-  if (!object(value) || typeof value.truncated !== 'boolean' || !Array.isArray(value.nodes) || value.nodes.length > MAX_STRUCTURE_NODES) return false;
+  if (!object(value) || typeof value.truncated !== 'boolean' || !Array.isArray(value.nodes) || value.nodes.length > MAX_STRUCTURE_NODES || ![undefined, STRUCTURE_STYLE_SET].includes(value.styleSet as number)) return false;
   const ids = new Set<number>();
   for (const [index, node] of value.nodes.entries()) {
     if (!object(node) || !finite(node.nodeId) || !Number.isInteger(node.nodeId) || node.nodeId < 0 || ids.has(node.nodeId) || typeof node.tag !== 'string' || !/^[a-z][a-z0-9-]*$/.test(node.tag) || ['script', 'style', 'iframe', 'object', 'embed', 'base', 'meta', 'link'].includes(node.tag) || typeof node.text !== 'string' || node.text.length > 160 || !attributes(node.attributes) || !object(node.styles) || Object.keys(node.styles).length > 64 || !Object.values(node.styles).every(item => typeof item === 'string' && item.length <= 2048)) return false;

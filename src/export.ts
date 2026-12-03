@@ -1,5 +1,10 @@
 import { DEFAULT_AGENT_INSTRUCTIONS, buildInteraction, type AgentBrief, type ElementEvidence, type ExportFormat, type ExportOptions, type Recording, type Selection } from './index';
 import { MOTION_TAG, isMotionSample, type MotionSample } from './motion';
+import { SVG_PAINT } from './svg';
+import { fragment, replaceCssUrls } from './replay';
+
+// Exported style values never carry a resource address, whatever recorder or edit produced them.
+const inert = (styles: Record<string, string>) => Object.fromEntries(Object.entries(styles).map(([key, value]) => [key, replaceCssUrls(value, fragment, 'url(omitted)')]));
 
 const safeProperty = (property: string) => /^(--[a-zA-Z0-9_-]+|[a-z][a-z0-9-]*)$/.test(property);
 const cssValue = (value: string) => value.replace(/url\s*\([^)]*\)/gi, 'none').replace(/[{};\r\n]/g, ' ').replace(/<\/style/gi, '');
@@ -30,7 +35,7 @@ export function createExport(recording: Recording, selection: Selection, format:
   const describe = (item: ElementEvidence) => ({ nodeId: item.nodeId, tag: item.tag, selector: item.selector, label: item.label, rect: item.rect, cssClass: item.nodeId === element.nodeId ? 'captured-element' : `interaction-node-${item.nodeId}`, ...(includeStructure && item.attributes ? { attributes: semantic(item.attributes) } : {}) });
   const editsFor = (item: { nodeId: number }) => item.nodeId === element.nodeId ? selection.overrides : selection.nodeOverrides?.[item.nodeId] ?? {};
   const evidence = (item: ElementEvidence) => {
-    const values = { ...item.styles, ...editsFor(item) };
+    const values = inert({ ...item.styles, ...editsFor(item) });
     return {
       element: describe(item),
       ...(options.styles ? { styles: Object.fromEntries(Object.entries(values).filter(([key]) => !isMotion(key))) } : {}),
@@ -39,10 +44,12 @@ export function createExport(recording: Recording, selection: Selection, format:
     };
   };
   const nodeData = (node: NonNullable<Selection['structure']>['nodes'][number]) => {
-    const values = { ...node.styles, ...editsFor(node) };
+    const values = inert({ ...node.styles, ...editsFor(node) });
     return { nodeId: node.nodeId, parentId: node.parentId, tag: node.tag, text: node.text, ...(node.content ? { content: node.content } : {}), attributes: semantic(node.attributes), cssClass: node.nodeId === element.nodeId ? 'captured-element' : `interaction-node-${node.nodeId}`, ...(options.styles ? { styles: Object.fromEntries(Object.entries(values).filter(([key]) => !isMotion(key))) } : {}), ...(options.animations ? { motionStyles: Object.fromEntries(Object.entries(values).filter(([key]) => isMotion(key))) } : {}) };
   };
-  const structureData = (structure: NonNullable<Selection['structure']>) => ({ truncated: structure.truncated, nodes: structure.nodes.map(nodeData) });
+  const structureData = (structure: NonNullable<Selection['structure']>) => ({ truncated: structure.truncated, ...(structure.styleSet ? { styleSet: structure.styleSet } : {}), nodes: structure.nodes.map(nodeData) });
+  // Paint attributes are styles: without the styles option only the geometry stays.
+  const svgData = (svg: NonNullable<NonNullable<typeof context>['svg']>) => ({ ...svg, subtrees: svg.subtrees.map(item => ({ ...item, nodes: item.nodes.map(node => ({ ...node, attributes: options.styles ? node.attributes : Object.fromEntries(Object.entries(node.attributes).filter(([name]) => !SVG_PAINT.includes(name))) })) })) });
   const stateIds = context?.panelStates?.states.flatMap(state => state.added.map(node => node.nodeId)) ?? [];
   const allowed = (key: string) => isMotion(key) ? options.animations : options.styles;
   const panelStatesData = (states: NonNullable<NonNullable<typeof context>['panelStates']>) => ({
@@ -52,7 +59,7 @@ export function createExport(recording: Recording, selection: Selection, format:
       added: added.map(nodeData),
       changed: changed.map(({ styles, unsetStyles, attributes, ...change }) => {
         // Same split as structure nodes: layout styles and motion styles, each only when exported.
-        const kept = Object.entries(styles ?? {}).filter(([key]) => allowed(key));
+        const kept = Object.entries(inert(styles ?? {})).filter(([key]) => allowed(key));
         const layout = Object.fromEntries(kept.filter(([key]) => !isMotion(key)));
         const motion = Object.fromEntries(kept.filter(([key]) => isMotion(key)));
         const unset = (unsetStyles ?? []).filter(allowed);
@@ -61,10 +68,10 @@ export function createExport(recording: Recording, selection: Selection, format:
     })),
     omitted: states.omitted,
   });
-  const allStyles = { ...element.styles, ...selection.overrides };
+  const allStyles = inert({ ...element.styles, ...selection.overrides });
   const styles = Object.fromEntries(Object.entries(allStyles).filter(([property]) => !isMotion(property)));
   const motionStyles = Object.fromEntries(Object.entries(allStyles).filter(([property]) => isMotion(property)));
-  const edits = Object.fromEntries(Object.entries(selection.overrides).filter(([property]) => isMotion(property) ? options.animations : options.styles));
+  const edits = inert(Object.fromEntries(Object.entries(selection.overrides).filter(([property]) => isMotion(property) ? options.animations : options.styles)));
   const eventData = (item: Recording['observations'][number]) => ({ at: item.at, ...(item.eventAt !== undefined ? { eventAt: item.eventAt } : {}), trigger: item.trigger, nodeId: item.element.nodeId, ...(item.key ? { key: item.key } : {}), ...(options.states ? { states: item.element.states } : {}) });
   const interactions = recording.observations.filter(item => item.element.nodeId === element.nodeId).map(eventData);
   const interaction = context ? {
@@ -78,6 +85,7 @@ export function createExport(recording: Recording, selection: Selection, format:
       ...structureData(context.panel.structure),
     } } : {}),
     ...(includeStructure && context.panel.structure && context.panelStates ? { panelStates: panelStatesData(context.panelStates) } : {}),
+    ...(includeStructure && context.panel.structure && context.svg ? { svg: svgData(context.svg) } : {}),
     ...(options.states ? { checkpoints: context.checkpoints.map(item => ({ at: item.at, state: item.state, trigger: evidence(item.element), ...(item.panel ? { panel: evidence(item.panel) } : {}) })) } : {}),
     ...(options.interactions ? { events: context.events.map(eventData) } : {}),
     gaps: [...context.gaps, viewportGap],
@@ -93,7 +101,7 @@ export function createExport(recording: Recording, selection: Selection, format:
     ...(options.interactions ? { interactions } : {}),
     previewEdits: edits,
     ...(Object.keys(textEdits).length ? { previewTextEditsByNode: textEdits } : {}),
-    ...(selection.nodeOverrides ? { previewEditsByNode: Object.fromEntries(Object.entries(selection.nodeOverrides).filter(([id]) => Number(id) === element.nodeId || includeStructure && selection.structure?.nodes.some(node => node.nodeId === Number(id))).map(([id, values]) => [id, Object.fromEntries(Object.entries(values).filter(([key]) => isMotion(key) ? options.animations : options.styles))])) } : {}),
+    ...(selection.nodeOverrides ? { previewEditsByNode: Object.fromEntries(Object.entries(selection.nodeOverrides).filter(([id]) => Number(id) === element.nodeId || includeStructure && selection.structure?.nodes.some(node => node.nodeId === Number(id))).map(([id, values]) => [id, inert(Object.fromEntries(Object.entries(values).filter(([key]) => isMotion(key) ? options.animations : options.styles)))])) } : {}),
     ...(selection.structure && includeStructure ? { structure: { at: selection.at, provenance: 'recomputed', ...structureData(selection.structure) } } : {}),
     ...(interaction ? { interaction } : {}),
     gaps: [...recording.gaps, viewportGap, ...(selection.structure ? ['Selected structure is recomputed in replay. External assets, original handlers and unvisited states are not recovered.', ...(selection.structure.truncated ? ['Selected structure is partial; capture limits omitted some nodes or text.'] : [])] : [])],
