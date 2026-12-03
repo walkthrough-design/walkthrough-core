@@ -9,8 +9,9 @@ export const MAX_COMPONENT_PSEUDO = 64;
 export const MAX_COMPONENT_ANIMATIONS = 64;
 export const MAX_COMPONENT_PROPERTIES = 128;
 export const MAX_COMPONENT_SHEETS = 200;
-// Room kept for the sheet list and omissions, so the whole envelope stays within MAX_COMPONENT_CSS_BYTES.
-const ENVELOPE_RESERVE = 16_000;
+export const MAX_COMPONENT_REFS = 64;
+// Room kept for the sheet list, image refs and omissions, so the whole envelope stays within MAX_COMPONENT_CSS_BYTES.
+const ENVELOPE_RESERVE = 24_000;
 const utf8 = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
 
 const PRIVATE = '.rr-mask,.rr-block,[data-private],[data-walkthrough-block]';
@@ -35,7 +36,7 @@ export interface ComponentCss {
   animations: { nodeId: number; name: string; keyframes: Record<string, string | number | null>[]; duration: number; delay: number; easing: string; iterations: number; infinite?: true; playState: string }[];
   sheets: { index: number; kind: 'inline' | 'linked' | 'adopted' | 'shadow'; readable: boolean; rules: number }[];
   refs: ComponentAssetRef[];
-  omitted: { kind: 'rules' | 'keyframes' | 'pseudo' | 'animations' | 'properties' | 'nested' | 'sheet' | 'value'; count: number; reason: string }[];
+  omitted: { kind: 'rules' | 'keyframes' | 'pseudo' | 'animations' | 'properties' | 'nested' | 'sheet' | 'value' | 'refs'; count: number; reason: string }[];
 }
 
 /**
@@ -67,19 +68,24 @@ export function collectComponentCss(root: Element, getNodeId: (element: Element)
   const masked = (element: Element) => !!element.closest(FIELDS);
 
   let nextRef = 1;
+  const addRef = (url: URL, kind: ComponentAssetRef['kind'], source: ComponentAssetRef['source']) => {
+    if (css.refs.length >= MAX_COMPONENT_REFS) { omit('refs', `over ${MAX_COMPONENT_REFS} asset refs`); return 'omitted'; }
+    const ref = `a${nextRef++}`;
+    const urlClass = url.protocol === 'data:' ? 'data' : url.protocol === 'blob:' ? 'blob' : url.origin === win.location.origin ? 'same-origin' : 'cross-origin';
+    css.refs.push({ ref, kind, source, urlClass });
+    candidates.set(ref, url.href);
+    return ref;
+  };
   const value = (raw: string, source: ComponentAssetRef['source'], kind: ComponentAssetRef['kind']) => {
     if (/[\\\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(raw)) { omit('value', 'escape or control character'); return 'omitted'; }
     // Length is checked after URLs become tokens, so an inline image is a ref, not a dropped value.
     const tokenized = replaceCssUrls(raw, fragment, url => {
       let parsed: URL | undefined;
       try { parsed = new URL(url, doc.baseURI); } catch { /* not a URL */ }
-      // A query can carry user or session data: such a URL is omitted, not stripped to some other resource.
-      if (!parsed || parsed.search || !['http:', 'https:', 'data:', 'blob:'].includes(parsed.protocol)) { omit('value', 'url with a query or an unsupported scheme'); return 'url(omitted)'; }
-      const ref = `a${nextRef++}`;
-      const urlClass = parsed.protocol === 'data:' ? 'data' : parsed.protocol === 'blob:' ? 'blob' : parsed.origin === win.location.origin ? 'same-origin' : 'cross-origin';
-      css.refs.push({ ref, kind, source, urlClass });
-      candidates.set(ref, parsed.href);
-      return `url(asset:${ref})`;
+      if (!parsed || !['http:', 'https:', 'data:', 'blob:'].includes(parsed.protocol)) { omit('value', 'url with an unsupported scheme'); return 'url(omitted)'; }
+      // The URL stays exact, query included: the resolver decides which queries are public variants.
+      const ref = addRef(parsed, kind, source);
+      return ref === 'omitted' ? 'url(omitted)' : `url(asset:${ref})`;
     });
     if (tokenized.length > 2048) { omit('value', 'over 2048 characters'); return 'omitted'; }
     return tokenized;
@@ -202,6 +208,14 @@ export function collectComponentCss(root: Element, getNodeId: (element: Element)
       if (css.pseudo.length >= MAX_COMPONENT_PSEUDO) { omit('pseudo', `over ${MAX_COMPONENT_PSEUDO} pseudo-elements`); continue; }
       add(css.pseudo, 'pseudo', () => ({ nodeId, pseudo, content: value(style.content, { nodeId, pseudo, property: 'content' }, 'image').slice(0, 160), styles: Object.fromEntries(pseudoStyles.map(property => [property, value(style.getPropertyValue(property), { nodeId, pseudo, property }, 'image')])) }));
     }
+  }
+  // Images the subtree shows, as the browser chose them (currentSrc), as refs only: no element entry, no URL.
+  for (const [element, nodeId] of nodes) {
+    if (!(element instanceof win.HTMLImageElement) || !element.currentSrc || masked(element)) continue;
+    let url: URL | undefined;
+    try { url = new URL(element.currentSrc); } catch { /* not a URL */ }
+    if (!url || !['http:', 'https:', 'data:', 'blob:'].includes(url.protocol)) { omit('value', 'url with an unsupported scheme'); continue; }
+    addRef(url, 'image', { nodeId, property: 'src' });
   }
   // Animations running now, including those on descendants (WAAPI, CSS animations and transitions).
   const ids = new Map(nodes);
