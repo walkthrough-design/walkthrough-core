@@ -25,6 +25,9 @@ const remoteCss = (value: string) => replaceCssUrls(letters(value)
 
 export function sanitizeReplayEvents(events: eventWithTime[]): eventWithTime[] {
   const copy = structuredClone(events);
+  // rrweb records a same-document SVG href as the page URL plus #id; it becomes the bare #id again.
+  const documents = new Set(copy.filter(event => event.type === 4).map(event => String(event.data.href).split('#')[0]));
+  const local = (url: string) => { const hash = url.indexOf('#'); return hash > 0 && documents.has(url.slice(0, hash)) ? url.slice(hash) : url; };
   for (const event of copy) {
     // A stripped iframe's document must not reopen and replace the top-level replay document.
     if (event.type === 3 && event.data.source === 0) event.data.adds = event.data.adds.filter(({ node }) => node.type !== 0);
@@ -41,6 +44,7 @@ export function sanitizeReplayEvents(events: eventWithTime[]): eventWithTime[] {
     for (const key of Object.keys(node)) {
       if (key === 'attributes' && node[key] && typeof node[key] === 'object') {
         for (const attr of Object.keys(node[key])) {
+          if (/^(?:xlink:)?href$/i.test(attr) && node.isSVG === true && typeof node[key][attr] === 'string') node[key][attr] = local(node[key][attr]);
           const url = node[key][attr];
           // Only in their own context: an SVG reference to an element of this document, or an img showing an embedded raster image.
           if (/^(?:xlink:)?href$/i.test(attr) && node.isSVG === true && typeof url === 'string' && fragment(url)) continue;

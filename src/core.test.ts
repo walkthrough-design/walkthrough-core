@@ -601,7 +601,8 @@ const svgRecording: Recording = { ...recording, events: [
     { type: 2, id: 21, tagName: 'div', attributes: { id: 'products-panel' }, childNodes: [
       el(50, 'svg', { viewBox: '0 0 24 24', onload: 'alert(1)' }, [el(51, 'defs', {}, [el(52, 'lineargradient', { id: 'g' }, [el(53, 'stop', { offset: '0', 'stop-color': 'red' })])]), el(54, 'path', { d: 'M0', fill: 'url(#g)' })]),
       el(60, 'svg', { viewBox: '0 0 16 16' }, [
-        el(61, 'use', { href: '#icon' }),
+        el(61, 'use', { href: 'https://example.com/#icon' }),
+        el(67, 'use', { href: 'https://example.com/other#icon' }),
         el(62, 'animate', { attributeName: 'href', to: 'https://x.test/a.svg#i' }),
         el(63, 'foreignobject', {}, [{ type: 2, id: 64, tagName: 'script', attributes: {}, childNodes: [] }]),
         el(65, 'path', { d: 'M5', fill: 'url(https://x.test/p.svg#a)' }),
@@ -630,16 +631,16 @@ test('svg children are rebuilt from the recorded DOM at each structure time, sta
   const shape = svg.subtrees.map(item => [item.at, item.rootId, item.referencedFrom, item.nodes.map(node => [node.nodeId, node.tag, node.attributes])]);
   expect(shape).toEqual([
     [50, 50, undefined, [[50, 'svg', { viewBox: '0 0 24 24' }], [51, 'defs', {}], [52, 'lineargradient', { id: 'g' }], [53, 'stop', { offset: '0', 'stop-color': 'red' }], [54, 'path', { d: 'M0', fill: 'url(#g)' }]]],
-    [50, 60, undefined, [[60, 'svg', { viewBox: '0 0 16 16' }], [61, 'use', { href: '#icon' }], [65, 'path', { d: 'M5' }], [66, 'path', { d: 'M6', stroke: 'url(#secret)' }]]],
+    [50, 60, undefined, [[60, 'svg', { viewBox: '0 0 16 16' }], [61, 'use', { href: '#icon' }], [67, 'use', {}], [65, 'path', { d: 'M5' }], [66, 'path', { d: 'M6', stroke: 'url(#secret)' }]]],
     [50, 71, 60, [[71, 'symbol', { id: 'icon', viewBox: '0 0 8 8' }], [72, 'path', { d: 'S' }]]],
     [150, 50, undefined, [[50, 'svg', { viewBox: '0 0 24 24' }], [51, 'defs', {}], [52, 'lineargradient', { id: 'g' }], [56, 'stop', { offset: '1' }], [55, 'circle', { r: '2' }], [54, 'path', { d: 'M1', fill: 'url(#g)' }]]],
-    [150, 60, undefined, [[60, 'svg', { viewBox: '0 0 16 16' }], [61, 'rect', { width: '4' }], [65, 'path', { d: 'M5' }], [66, 'path', { d: 'M6', stroke: 'url(#secret)' }]]],
+    [150, 60, undefined, [[60, 'svg', { viewBox: '0 0 16 16' }], [67, 'use', {}], [61, 'rect', { width: '4' }], [65, 'path', { d: 'M5' }], [66, 'path', { d: 'M6', stroke: 'url(#secret)' }]]],
     [250, 50, undefined, [[50, 'svg', { viewBox: '0 0 24 24' }], [51, 'defs', {}], [52, 'lineargradient', { id: 'g' }], [56, 'stop', { offset: '1' }], [55, 'circle', { r: '2' }], [54, 'path', { d: 'M2', fill: 'url(#g)' }], [57, 'g', {}], [58, 'path', { d: 'G' }]]],
   ]);
   expect(svg.subtrees.find(item => item.rootId === 50 && item.at === 150)!.nodes.find(node => node.nodeId === 55)!.parentId).toBe(50);
-  expect(svg).toMatchObject({ provenance: 'recorded-dom', omitted: [], dropped: { animations: 2, elements: 2, values: 4 } });
+  expect(svg).toMatchObject({ provenance: 'recorded-dom', omitted: [], dropped: { animations: 2, elements: 2, values: 6 } });
   expect(context.gaps).toContain('2 SVG animation element(s) (animate, set, animateTransform, animateMotion) are not exported; shapes carry their recorded attributes, not animated values.');
-  expect(context.gaps).toContain('4 SVG attribute value(s) were removed: they reference outside the document or contain escapes or control characters.');
+  expect(context.gaps).toContain('6 SVG attribute value(s) were removed: they reference outside the document or contain escapes or control characters.');
   expect(context.gaps.some(gap => gap.includes('earlier recorder'))).toBe(false);
   const options = { styles: true, animations: true, states: true, interactions: true, structure: true };
   const json = createExport(svgRecording, { ...interactionSelection, at: 60 }, 'json', options);
@@ -677,4 +678,10 @@ test('every spelling of a resource address is neutral in replay and in exported 
   const exported = createExport(recording, { ...selection, element: { ...selection.element, styles: { ...selection.element.styles, filter: 'url("https://x.test/j")' } }, overrides: { 'background-image': spellings.join(', ') } }, 'json', { styles: true, animations: true, states: true, interactions: true, structure: true });
   expect(exported).not.toContain('x.test');
   expect(JSON.parse(exported).styles.filter).toBe('url(omitted)');
+});
+
+test('replay keeps a same-document svg href recorded as the page URL plus #id, and nothing else', () => {
+  const svg = (href: string) => (sanitizeReplayEvents([recording.events[0]!, { type: 2, timestamp: 1001, data: { initialOffset: { top: 0, left: 0 }, node: { type: 2, id: 1, tagName: 'use', isSVG: true, attributes: { href }, childNodes: [] } } } as Recording['events'][number]])[1] as { data: { node: { attributes: object } } }).data.node.attributes;
+  expect(svg('https://example.com/#icon')).toEqual({ href: '#icon' });
+  for (const href of ['https://example.com/other#icon', 'https://x.test/#icon', 'https://example.com/#a\\:b']) expect(svg(href)).toEqual({});
 });

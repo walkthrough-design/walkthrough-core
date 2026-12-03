@@ -49,7 +49,10 @@ export function recordedSvg(recording: Recording, requests: { at: number; rootId
     if (siblings) index < 0 ? siblings.push(serialized.id) : siblings.splice(index, 0, serialized.id);
     for (const child of serialized.childNodes ?? []) insert(child, serialized.id);
   };
+  // rrweb writes a same-document href as the document URL plus #id; it is matched against the recorded document.
+  let documentUrl = '';
   const apply = (event: Recording['events'][number]) => {
+    if (event.type === 4) { documentUrl = String(event.data.href).split('#')[0]!; return; }
     if (event.type === 2) { dom.clear(); insert(event.data.node as Serialized, null); return; }
     if (event.type !== 3 || event.data.source !== 0) return;
     for (const { id } of event.data.removes) detach(id);
@@ -83,7 +86,11 @@ export function recordedSvg(recording: Recording, requests: { at: number; rootId
   const cleanValue = (tag: string, name: string, value: string): string | undefined => {
     // Whitespace aside, no control characters or escapes: CSS escapes could spell a function name the parser cannot see.
     if (/[\\\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value)) return;
-    if (name === 'href' || name === 'xlink:href') return REFERRERS.has(tag) && fragment(value) ? value : undefined;
+    if (name === 'href' || name === 'xlink:href') {
+      const hash = value.indexOf('#');
+      const local = hash > 0 && documentUrl && value.slice(0, hash) === documentUrl ? value.slice(hash) : value;
+      return REFERRERS.has(tag) && fragment(local) ? local : undefined;
+    }
     return replaceCssUrls(value, fragment, '\u0000') === value ? value : undefined;
   };
   const serialize = (rootId: number, referenced: Set<string>) => {
