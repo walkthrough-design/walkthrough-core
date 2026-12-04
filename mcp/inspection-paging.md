@@ -44,3 +44,7 @@ Pass `rootNodeId` as `nodeId` and the capture's `at` to `inspect_interaction`. T
 ## States observed after the pick
 
 The `deepEvidence` section is the snapshot at its recorded `at`. When enabled, the separate `followedStates` section contains later observed structures of that picked root and its linked panels. Each optional `after` refers to a nearby observed input. It carries no causal claim. Use the `end` reason and omitted count to understand how the observation stopped. A missing end leaves the reason and final count unknown. The named section uses the same cursor and response cap as the snapshot.
+
+A linked panel revision reports `linked` in the capture index, summary and full snapshot. The link identifies the original pick, the panel key, its mount and the revision within that panel. Use the revision's own node and timestamp to see its exact asset refs and outcomes. The same ref name can identify a different asset in another revision. Asset bytes remain in the local companion.
+
+The `followedStates` section gives reconstructed states in time order. New captures can report whether each state settled and how many changes were folded into it. See the summary for budget omissions, linked-panel limits and a broken sequence. A broken sequence exports its valid prefix.

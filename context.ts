@@ -37,7 +37,7 @@ export function deepCapturePage(recording: Recording, offset: number, limit: num
   const captures = listDeepEvidence(recording);
   if (!captures.length) return undefined;
   return {
-    entries: captures.slice(offset, offset + limit).map(({ at, observedAt, rootNodeId }) => ({ at, observedAt, rootNodeId })),
+    entries: captures.slice(offset, offset + limit).map(({ at, observedAt, rootNodeId, linked }) => ({ at, observedAt, rootNodeId, ...(linked ? { linked } : {}) })),
     nextOffset: offset + limit < captures.length ? offset + limit : null,
   };
 }

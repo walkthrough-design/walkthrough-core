@@ -257,15 +257,24 @@ export interface DeepEvidence {
   element: ElementEvidence;
   structure: CapturedStructure;
   css: ComponentCss;
+  /**
+   * Set when this is a revision of a panel the picked component controls, captured while it was followed.
+   * `captureAt`/`rootNodeId` name the pick, `key` the panel (one asset bucket), `mountAt` the followed state that
+   * sent this panel in full (the mount it belongs to), `revision` its place in the bucket (1..8, remounts included).
+   */
+  linked?: DeepEvidenceLink;
 }
+export interface DeepEvidenceLink { captureAt: number; rootNodeId: number; key: `${'aria-controls' | 'aria-owns'}:${string}`; mountAt: number; revision: number }
+export const MAX_LINKED_REVISIONS = 8;
+export const MAX_LINKED_BUCKETS = 3;
 
 /** Captures a picked component. The candidate URL map stays with the caller (the capture realm); it is never part of the evidence. */
-export function captureDeepEvidence(root: Element, getNodeId: (element: Element) => number, at: number): { evidence: DeepEvidence; candidates: Map<string, string> } {
+export function captureDeepEvidence(root: Element, getNodeId: (element: Element) => number, at: number, linked?: DeepEvidenceLink): { evidence: DeepEvidence; candidates: Map<string, string> } {
   const rootNodeId = getNodeId(root);
   if (rootNodeId < 0) throw new Error('This element is not part of the recording.');
   const win = root.ownerDocument.defaultView!;
   const { css, candidates } = collectComponentCss(root, getNodeId, 'captured');
-  return { evidence: { version: 1, provenance: 'live-selection', observedAt: new Date().toISOString(), at, viewport: { width: win.innerWidth, height: win.innerHeight }, rootNodeId, element: captureElement(root, rootNodeId), structure: captureStructure(root, getNodeId), css }, candidates };
+  return { evidence: { version: 1, provenance: 'live-selection', observedAt: new Date().toISOString(), at, viewport: { width: win.innerWidth, height: win.innerHeight }, rootNodeId, element: captureElement(root, rootNodeId), structure: captureStructure(root, getNodeId), css, ...(linked ? { linked } : {}) }, candidates };
 }
 
 /** Splits a selector list at top-level commas (not inside :is(), :not(), attribute values or strings). */
