@@ -18,10 +18,13 @@ export const inspectPaging = {
   revision: revision.optional().describe('Pass the revision from the summary or the previous page. Required on continuation.'),
 };
 export const inspectPagingHelp = 'Large evidence returns a summary of omitted sections and visited panel states, with a behaviorSummary when available. Use view=page with a listed section. Concatenate page.chunk in nextOffset order and parse JSON after all chunks arrive. Keep the selection, format and include options the same, and pass the revision. For text encoding, use the concatenated text as-is.';
+const captureLink = z.object({
+  captureAt: z.number(), rootNodeId: offset, key: z.string(), mountAt: z.number(), revision: z.number().int().min(1).max(8),
+}).optional();
 export const deepCaptureIndex = z.object({
-  entries: z.array(z.object({ at: z.number(), observedAt: z.string(), rootNodeId: offset })),
+  entries: z.array(z.object({ at: z.number(), observedAt: z.string(), rootNodeId: offset, linked: captureLink })),
   nextOffset: offset.nullable(),
-}).optional().describe('Live component snapshots, separate from recorded interaction steps.');
+}).optional().describe('Live component snapshots and bound panel revisions, separate from recorded interaction steps.');
 
 export const inspectPagingOutput = {
   summary: z.object({
@@ -33,9 +36,13 @@ export const inspectPagingOutput = {
     omittedPanelStates: z.array(z.object({ from: z.number(), to: z.number(), count: offset, reason: z.string() })),
     omittedSections: z.array(sections),
     deepEvidence: z.object({
-      at: z.number(), observedAt: z.string(), rootNodeId: offset, unreadableSheets: offset, omissionKinds: offset,
+      at: z.number(), observedAt: z.string(), rootNodeId: offset, unreadableSheets: offset, omissionKinds: offset, linked: captureLink,
     }).optional(),
-    followedStates: z.object({ states: offset, omitted: offset.optional(), endAt: z.number().optional(), reason: z.string().optional() }).optional(),
+    followedStates: z.object({
+      states: offset, omitted: offset.optional(), endAt: z.number().optional(), reason: z.string().optional(),
+      linkedOmitted: z.array(z.object({ key: z.string(), reason: z.enum(['revision-limit', 'bucket-limit', 'capture-failed']), count: offset })).optional(),
+      broken: z.object({ at: z.number(), reason: z.string() }).optional(),
+    }).optional(),
     behaviorSummary: z.looseObject({ version: z.literal(1) }).optional().describe('Compact recorded state changes and references into panelStates, events and motion.'),
   }).optional(),
   page: z.object({
@@ -54,7 +61,7 @@ type Evidence = {
   motionTimeline?: unknown;
   behaviorSummary?: BehaviorSummary;
   deepEvidence?: DeepEvidence;
-  followedStates?: { states: FollowState[]; end?: FollowEnd };
+  followedStates?: { states: FollowState[]; end?: FollowEnd; broken?: { at: number; reason: string } };
   gaps?: unknown;
   interaction?: {
     trigger?: { element?: { nodeId?: number } };
@@ -117,10 +124,12 @@ export function inspectResult(exported: string, format: 'json' | 'prompt' | 'css
       ...(deepEvidence ? { deepEvidence: {
         at: deepEvidence.at, observedAt: deepEvidence.observedAt, rootNodeId: deepEvidence.rootNodeId,
         unreadableSheets: deepEvidence.css.sheets.filter(sheet => !sheet.readable).length,
-        omissionKinds: deepEvidence.css.omitted.length,
+        omissionKinds: deepEvidence.css.omitted.length, ...(deepEvidence.linked ? { linked: deepEvidence.linked } : {}),
       } } : {}),
       ...(followed ? { followedStates: {
         states: followed.states.length, omitted: followed.end?.omitted, endAt: followed.end?.at, reason: followed.end?.reason,
+        ...(followed.end?.linkedOmitted ? { linkedOmitted: followed.end.linkedOmitted } : {}),
+        ...(followed.broken ? { broken: followed.broken } : {}),
       } } : {}),
       omittedPanelStates: panelStates?.omitted ?? [], behaviorSummary: evidence?.behaviorSummary,
       omittedSections: sections.options.filter(section => section === 'panelState' ? !!panelStates?.states.length : available[section] !== undefined),

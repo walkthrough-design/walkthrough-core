@@ -1,8 +1,9 @@
 import { CONTROL_KEYS, MAX_STRUCTURE_NODES, SEMANTIC_ATTRIBUTES, STRUCTURE_STYLE_SET, STYLE_PROPERTIES, type CaptureBatch, type CapturedStructure, type Recording, type ElementEvidence, type Observation, type Remix, type eventWithTime } from './index';
 import { validTextEdits, validTextParts } from './text';
+import { structureStyleProperties } from './capture';
 import { MOTION_TAG, isMotionSample, type MotionSample } from './motion';
-import { DEEP_EVIDENCE_TAG, MAX_DEEP_EVIDENCE_BYTES, type DeepEvidence } from './component-css';
-import { DEEP_STATE_TAG, MAX_FOLLOW_PANELS, MAX_FOLLOW_STATE_BYTES, type FollowPayload, type FollowState } from './follow';
+import { DEEP_EVIDENCE_TAG, MAX_DEEP_EVIDENCE_BYTES, MAX_LINKED_BUCKETS, MAX_LINKED_REVISIONS, type DeepEvidence } from './component-css';
+import { DEEP_STATE_TAG, FOLLOW_EVENTS, MAX_FOLLOW_PANELS, MAX_FOLLOW_STATE_BYTES, MAX_FOLLOW_STYLES, decodeFollowPrefix, type FollowNode, type FollowPayload, type FollowState, type FollowStateV1, type FollowWireState } from './follow';
 
 export const MAX_RECORDING_BYTES = 128 * 1024 * 1024;
 export const MAX_EVENTS = 250_000;
@@ -66,10 +67,14 @@ const timed = (item: Record<string, unknown>) => typeof item.name === 'string' &
  */
 export function readDeepEvidence(value: unknown): DeepEvidence {
   const fail = (what: string) => { throw new Error(`Invalid recording: malformed deep evidence ${what}.`); };
-  if (!only(value, ['version', 'provenance', 'observedAt', 'at', 'viewport', 'rootNodeId', 'element', 'structure', 'css'])) fail('envelope');
+  if (!only(value, ['version', 'provenance', 'observedAt', 'at', 'viewport', 'rootNodeId', 'element', 'structure', 'css'], ['linked'])) fail('envelope');
   const evidence = value as Record<string, unknown>;
   assert(new TextEncoder().encode(JSON.stringify(evidence)).length <= MAX_DEEP_EVIDENCE_BYTES, 'deep evidence over its size bound.');
   if (evidence.version !== 1 || evidence.provenance !== 'live-selection' || typeof evidence.observedAt !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(evidence.observedAt) || !finite(evidence.at) || evidence.at < 0 || !nodeId(evidence.rootNodeId)) fail('envelope');
+  const link = evidence.linked;
+  if (link !== undefined && (!only(link, ['captureAt', 'rootNodeId', 'key', 'mountAt', 'revision']) || !finite(link.captureAt) || link.captureAt < 0 || !nodeId(link.rootNodeId)
+    || link.rootNodeId === evidence.rootNodeId || !followTargetKey(link.key) || link.key === 'root' || !finite(link.mountAt) || link.mountAt < link.captureAt
+    || link.mountAt > (evidence.at as number) || !Number.isInteger(link.revision) || (link.revision as number) < 1 || (link.revision as number) > MAX_LINKED_REVISIONS)) fail('link');
   if (!only(evidence.viewport, ['width', 'height']) || !finite(evidence.viewport.width) || !finite(evidence.viewport.height)) fail('viewport');
   const picked = evidence.element;
   if (!only(picked, ['nodeId', 'tag', 'selector', 'label', 'styles', 'rect', 'states', 'animations'], ['attributes']) || !element(picked) || picked.nodeId !== evidence.rootNodeId
@@ -100,34 +105,111 @@ export function readDeepEvidence(value: unknown): DeepEvidence {
 
 const structureNode = (node: unknown) => only(node, ['nodeId', 'parentId', 'tag', 'text', 'attributes', 'styles'], ['content']);
 const closedStructure = (value: unknown): value is CapturedStructure => only(value, ['nodes', 'truncated'], ['styleSet']) && structure(value) && value.nodes.every(structureNode);
-/** Checks an observed state or end of a followed component exactly. */
+let followStyleProperties: Set<string> | undefined;
+const followTargetKey = (value: unknown) => typeof value === 'string' && (value === 'root' || /^aria-(controls|owns):\S{1,256}$/.test(value));
+const indexes = (value: unknown) => Array.isArray(value) && value.length <= 512 && value.every((item, index) => nodeId(item) && item < MAX_FOLLOW_STYLES && (index === 0 || item > value[index - 1]));
+const followNode = (node: unknown) => only(node, ['nodeId', 'parentId', 'tag', 'text', 'attributes', 'styles'], ['content']) && indexes(node.styles)
+  // The node checks of a captured structure, with its styles left to the dictionary.
+  && Array.isArray(node.content ?? []) && ((node.content ?? []) as unknown[]).every(part => !object(part) || !('nodeId' in part) || (only(part, ['nodeId']) && nodeId(part.nodeId)))
+  && structure({ nodes: [{ ...node, parentId: null, styles: {}, ...(node.content ? { content: (node.content as object[]).filter(part => !('nodeId' in part)) } : {}) }], truncated: false });
+const followTarget = (value: unknown) => {
+  if (!object(value) || !followTargetKey(value.key)) return false;
+  if ('full' in value) return only(value, ['key', 'full'], ['truncated']) && (value.truncated ?? false) !== undefined && [true, false, undefined].includes(value.truncated as boolean)
+    && Array.isArray(value.full) && value.full.every(followNode) && structure({ nodes: (value.full as FollowNode[]).map(node => ({ ...node, styles: {} })), truncated: false });
+  if ('absent' in value) return only(value, ['key', 'absent']) && value.absent === true;
+  if ('omitted' in value) return only(value, ['key', 'omitted']) && only(value.omitted, ['reason', 'bytes']) && (value.omitted as Record<string, unknown>).reason === 'state-bytes' && nodeId((value.omitted as Record<string, unknown>).bytes);
+  return only(value, ['key', 'truncated'], ['removed', 'upsert']) && typeof value.truncated === 'boolean'
+    && (value.removed === undefined || (Array.isArray(value.removed) && value.removed.every(nodeId)))
+    && (value.upsert === undefined || (Array.isArray(value.upsert) && value.upsert.length <= MAX_STRUCTURE_NODES && value.upsert.every(followNode)));
+};
+const followEvent = (after: unknown, at: number) => only(after, ['type', 'nodeId', 'at']) && (FOLLOW_EVENTS as readonly string[]).includes(after.type as string) && nodeId(after.nodeId) && finite(after.at) && after.at <= at;
+/** Checks an observed state or end of a followed component exactly (version 1 or 2). */
 export function readFollowPayload(value: unknown): FollowPayload {
   const fail = (what: string) => { throw new Error(`Invalid recording: malformed followed component ${what}.`); };
-  if (!object(value) || value.version !== 1 || !nodeId(value.rootNodeId) || !finite(value.captureAt) || value.captureAt < 0 || !finite(value.at) || value.at < value.captureAt) fail('payload');
+  if (!object(value) || (value.version !== 1 && value.version !== 2) || !nodeId(value.rootNodeId) || !finite(value.captureAt) || value.captureAt < 0 || !finite(value.at) || value.at < value.captureAt) fail('payload');
   const item = value as Record<string, unknown>;
   if (item.kind === 'end') {
-    if (!only(item, ['version', 'kind', 'captureAt', 'rootNodeId', 'at', 'reason', 'states', 'omitted']) || !['stopped', 'cancelled', 'replaced', 'detached', 'limit'].includes(item.reason as string) || !nodeId(item.states) || !nodeId(item.omitted)) fail('end');
+    if (!only(item, ['version', 'kind', 'captureAt', 'rootNodeId', 'at', 'reason', 'states', 'omitted'], item.version === 2 ? ['linkedOmitted'] : []) || !['stopped', 'cancelled', 'replaced', 'detached', 'limit'].includes(item.reason as string) || !nodeId(item.states) || !nodeId(item.omitted)) fail('end');
+    const linkedOmitted = item.linkedOmitted;
+    if (linkedOmitted !== undefined && (!Array.isArray(linkedOmitted) || !linkedOmitted.length || linkedOmitted.length > 16 || !linkedOmitted.every(entry => only(entry, ['key', 'reason', 'count'])
+      && followTargetKey(entry.key) && entry.key !== 'root' && ['revision-limit', 'bucket-limit', 'capture-failed'].includes(entry.reason as string) && nodeId(entry.count) && (entry.count as number) > 0))) fail('end');
     return item as unknown as FollowPayload;
   }
-  if (item.kind !== 'observed-state' || !only(item, ['version', 'kind', 'captureAt', 'rootNodeId', 'at', 'structure', 'panels'], ['after'])) fail('state');
   assert(new TextEncoder().encode(JSON.stringify(item)).length <= MAX_FOLLOW_STATE_BYTES, 'followed component state over its size bound.');
+  if (item.kind !== 'observed-state') fail('state');
+  if (item.after !== undefined && !followEvent(item.after, item.at as number)) fail('event');
+  if (item.version === 2) {
+    if (!only(item, ['version', 'kind', 'captureAt', 'rootNodeId', 'at', 'settled', 'waitedMs', 'coalesced', 'stylesFrom', 'styles', 'targets'], ['after'])
+      || typeof item.settled !== 'boolean' || !nodeId(item.waitedMs) || !nodeId(item.coalesced) || !nodeId(item.stylesFrom)
+      || !Array.isArray(item.styles) || (item.stylesFrom as number) + item.styles.length > MAX_FOLLOW_STYLES
+      || !item.styles.every(entry => Array.isArray(entry) && entry.length === 2 && (followStyleProperties ??= new Set(structureStyleProperties())).has(entry[0]) && typeof entry[1] === 'string' && entry[1].length <= 512 && !/url\(\s*["']?(?!omitted\))/i.test(entry[1]))) fail('state');
+    const targets = item.targets;
+    if (!Array.isArray(targets) || !targets.length || targets.length > MAX_FOLLOW_PANELS + 1 || !targets.every(followTarget) || new Set(targets.map(target => target.key)).size !== targets.length) fail('targets');
+    const root = (targets as Record<string, unknown>[]).find(target => target.key === 'root');
+    if (root?.full && (root.full as FollowNode[])[0]?.nodeId !== item.rootNodeId) fail('structure');
+    if (root && ('absent' in root || 'omitted' in root)) fail('structure');
+    return item as unknown as FollowPayload;
+  }
+  if (!only(item, ['version', 'kind', 'captureAt', 'rootNodeId', 'at', 'structure', 'panels'], ['after'])) fail('state');
   if (!closedStructure(item.structure) || item.structure.nodes[0]?.nodeId !== item.rootNodeId) fail('structure');
   if (!Array.isArray(item.panels) || item.panels.length > MAX_FOLLOW_PANELS || !item.panels.every(panel => only(panel, ['relation', 'targetId', 'structure']) && ['aria-controls', 'aria-owns'].includes(panel.relation as string) && typeof panel.targetId === 'string' && panel.targetId.length <= 256 && closedStructure(panel.structure))) fail('panels');
-  const after = item.after;
-  if (after !== undefined && (!only(after, ['type', 'nodeId', 'at']) || !['pointerover', 'pointerout', 'click', 'focusin', 'focusout', 'change', 'keydown', 'transitionend', 'animationend'].includes(after.type as string) || !nodeId(after.nodeId) || !finite(after.at) || after.at > (item.at as number))) fail('event');
   return item as unknown as FollowPayload;
 }
 
-/** The observed states of the component picked by `evidence`, in time order, and how following ended (absent: the document ended). */
-export function followedStates(recording: Pick<Recording, 'events'>, evidence: Pick<DeepEvidence, 'at' | 'rootNodeId'>): { states: FollowState[]; end?: Extract<FollowPayload, { kind: 'end' }> } {
+/**
+ * The observed states of the component picked by `evidence`, reconstructed in time order, and how following ended
+ * (absent: the document ended). If a version 2 sequence stops rebuilding, the states before the break are returned
+ * with `broken` saying where and why; nothing after it is guessed.
+ */
+export function followedStates(recording: Pick<Recording, 'events'>, evidence: Pick<DeepEvidence, 'at' | 'rootNodeId'>): { states: FollowState[]; end?: Extract<FollowPayload, { kind: 'end' }>; broken?: { at: number; reason: string } } {
   const payloads = recording.events.flatMap(event => event.type === 5 && event.data.tag === DEEP_STATE_TAG ? [event.data.payload as FollowPayload] : [])
     .filter(item => item.captureAt === evidence.at && item.rootNodeId === evidence.rootNodeId).sort((a, b) => a.at - b.at);
-  return { states: payloads.filter((item): item is FollowState => item.kind === 'observed-state'), end: payloads.find(item => item.kind === 'end') as Extract<FollowPayload, { kind: 'end' }> | undefined };
+  const decoded = decodeFollowPrefix(payloads.filter((item): item is FollowStateV1 | FollowWireState => item.kind === 'observed-state'),
+    state => state.version === 1 || (closedStructure(state.structure) && state.structure.nodes[0]?.nodeId === state.rootNodeId && state.panels.every(panel => closedStructure(panel.structure))));
+  return { ...decoded, end: payloads.find(item => item.kind === 'end') as Extract<FollowPayload, { kind: 'end' }> | undefined };
 }
 
 /** Deep evidence captured during the recording, in time order. */
 export function listDeepEvidence(recording: Pick<Recording, 'events'>): DeepEvidence[] {
-  return recording.events.flatMap(event => event.type === 5 && event.data.tag === DEEP_EVIDENCE_TAG ? [event.data.payload as DeepEvidence] : []).sort((a, b) => a.at - b.at);
+  const all = recording.events.flatMap(event => event.type === 5 && event.data.tag === DEEP_EVIDENCE_TAG ? [event.data.payload as DeepEvidence] : []).sort((a, b) => a.at - b.at);
+  const linked = new Set(all.filter(item => item.linked).flatMap(item => linkedEvidence(recording, item.linked!)));
+  return all.filter(item => !item.linked || linked.has(item));
+}
+
+/**
+ * The linked-panel revisions of a pick that hold: each must name a followed state of that pick at `mountAt` that sent
+ * its panel in full with this evidence's root, revisions of a bucket count 1, 2, … in time, at most
+ * MAX_LINKED_REVISIONS per bucket and MAX_LINKED_BUCKETS per pick. Anything else is left out, never re-bound.
+ */
+export function linkedEvidence(recording: Pick<Recording, 'events'>, pick: Pick<DeepEvidence, 'at' | 'rootNodeId'> | { captureAt: number; rootNodeId: number }): DeepEvidence[] {
+  const captureAt = 'captureAt' in pick ? pick.captureAt : pick.at;
+  // The pick itself must be in the recording, and only mounts in the part of its follow that rebuilds count.
+  const picked = recording.events.some(event => event.type === 5 && event.data.tag === DEEP_EVIDENCE_TAG
+    && !(event.data.payload as DeepEvidence).linked && (event.data.payload as DeepEvidence).at === captureAt && (event.data.payload as DeepEvidence).rootNodeId === pick.rootNodeId);
+  if (!picked) return [];
+  const { states } = followedStates(recording, { at: captureAt, rootNodeId: pick.rootNodeId });
+  const valid = new Set(states.map(state => state.at));
+  const mounts = new Set<string>();
+  const wire = recording.events.flatMap(event => event.type === 5 && event.data.tag === DEEP_STATE_TAG ? [event.data.payload as FollowPayload] : [])
+    .filter((state): state is FollowWireState => state.kind === 'observed-state' && state.version === 2 && state.captureAt === captureAt && state.rootNodeId === pick.rootNodeId)
+    .sort((a, b) => a.at - b.at).slice(0, states.length);
+  for (const state of wire) {
+    if (!valid.has(state.at)) continue;
+    for (const target of state.targets) if (target.full && target.key !== 'root') mounts.add(JSON.stringify([target.key, state.at, target.full[0]!.nodeId]));
+  }
+  const revisions = recording.events.flatMap(event => event.type === 5 && event.data.tag === DEEP_EVIDENCE_TAG ? [event.data.payload as DeepEvidence] : [])
+    .filter(item => item.linked?.captureAt === captureAt && item.linked.rootNodeId === pick.rootNodeId).sort((a, b) => a.at - b.at);
+  const buckets = new Map<string, DeepEvidence[]>();
+  for (const item of revisions) {
+    const link = item.linked!;
+    if (!mounts.has(JSON.stringify([link.key, link.mountAt, item.rootNodeId]))) continue;
+    const bucket = buckets.get(link.key) ?? [];
+    if (!buckets.has(link.key) && buckets.size >= MAX_LINKED_BUCKETS) continue;
+    if (link.revision !== bucket.length + 1 || bucket.length >= MAX_LINKED_REVISIONS) continue;
+    bucket.push(item);
+    buckets.set(link.key, bucket);
+  }
+  return [...buckets.values()].flat().sort((a, b) => a.at - b.at);
 }
 
 /** The latest deep evidence for a node (its root or a node of its structure) captured at or before `at`; never a later one. */
@@ -268,9 +350,10 @@ export function joinCaptureDocuments(startEpoch: number, duration: number, chunk
         // Node references are remapped once, explicitly; rule and ref IDs, observedAt and viewport stay as captured.
         const evidence = readDeepEvidence(event.data.payload);
         const node = (value: number) => id(nodes, document, value);
+        const link = evidence.linked ? { linked: { ...evidence.linked, rootNodeId: node(evidence.linked.rootNodeId), captureAt: Math.max(0, evidence.linked.captureAt - offset), mountAt: Math.max(0, evidence.linked.mountAt - offset) } } : {};
         const css = evidence.css;
         events.push({ ...event, data: { ...event.data, payload: {
-          ...evidence, at: Math.max(0, evidence.at - offset), rootNodeId: node(evidence.rootNodeId),
+          ...evidence, ...link, at: Math.max(0, evidence.at - offset), rootNodeId: node(evidence.rootNodeId),
           element: { ...evidence.element, nodeId: node(evidence.element.nodeId) },
           structure: remap(structuredClone(evidence.structure), document) as DeepEvidence['structure'],
           css: { ...css,
@@ -286,8 +369,14 @@ export function joinCaptureDocuments(startEpoch: number, duration: number, chunk
         const item = readFollowPayload(event.data.payload);
         const node = (value: number) => id(nodes, document, value);
         const time = (value: number) => Math.max(0, value - offset);
+        const after = item.kind === 'observed-state' && item.after ? { after: { ...item.after, nodeId: node(item.after.nodeId), at: time(item.after.at) } } : {};
         events.push({ ...event, data: { ...event.data, payload: item.kind === 'end'
           ? { ...item, rootNodeId: node(item.rootNodeId), captureAt: time(item.captureAt), at: time(item.at) }
+          : item.version === 2 ? { ...item, rootNodeId: node(item.rootNodeId), captureAt: time(item.captureAt), at: time(item.at), ...after,
+            targets: item.targets.map(target => ({ ...target,
+              ...(target.full ? { full: remap(structuredClone(target.full), document) as FollowNode[] } : {}),
+              ...(target.upsert ? { upsert: remap(structuredClone(target.upsert), document) as FollowNode[] } : {}),
+              ...(target.removed ? { removed: target.removed.map(node) } : {}) })) }
           : { ...item, rootNodeId: node(item.rootNodeId), captureAt: time(item.captureAt), at: time(item.at),
             ...(item.after ? { after: { ...item.after, nodeId: node(item.after.nodeId), at: time(item.after.at) } } : {}),
             structure: remap(structuredClone(item.structure), document) as CapturedStructure,

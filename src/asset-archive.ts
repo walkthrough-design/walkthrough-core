@@ -6,9 +6,10 @@ export const MAX_IMAGE_PIXELS = 1_048_576;
 export const MAX_ARCHIVE_PIXELS = 4 * MAX_IMAGE_PIXELS;
 export const MAX_ARCHIVE_ASSETS = 32;
 export const MAX_ASSET_REFS = 64;
+export const MAX_LINKED_ARCHIVE_SNAPSHOTS = 8;
 
 const mediaTypes = ['image/png', 'image/jpeg', 'image/webp', 'font/woff2'] as const;
-const omissionReasons = ['unavailable', 'permission-denied', 'unsupported-url', 'private-query', 'unsupported-type', 'invalid-bytes', 'byte-limit', 'pixel-limit', 'cancelled'] as const;
+const omissionReasons = ['unavailable', 'permission-denied', 'unsupported-url', 'private-query', 'unsupported-type', 'invalid-bytes', 'byte-limit', 'pixel-limit', 'slot-limit', 'cancelled'] as const;
 export type ArchiveMediaType = typeof mediaTypes[number];
 export type AssetOmission = typeof omissionReasons[number];
 export interface ArchivedAsset {
@@ -148,33 +149,45 @@ const companionKind = 'walkthrough-asset-companion';
 const maxHeader = 32 * 1024;
 
 // A four-byte header length precedes the JSON manifest, then the raw bytes in asset order.
-export async function packAssetCompanion(binding: AssetBinding, archive: AssetArchive, blobs: ReadonlyMap<string, Blob>) {
-  if (!validateBinding(binding)) throw new Error('Invalid asset companion binding.');
-  await verifyAssetBlobs(archive, blobs);
-  const header = new TextEncoder().encode(JSON.stringify({ kind: companionKind, version: 1, binding, archive }));
-  if (header.byteLength > maxHeader) throw new Error('Asset companion metadata is too large.');
+function companionFile(value: object, assets: ArchivedAsset[], blobs: ReadonlyMap<string, Blob>, headerLimit: number) {
+  const header = new TextEncoder().encode(JSON.stringify(value));
+  if (header.byteLength > headerLimit) throw new Error('Asset companion metadata is too large.');
   const prefix = new DataView(new ArrayBuffer(4));
   prefix.setUint32(0, header.byteLength);
-  return new Blob([prefix.buffer, header, ...archive.assets.map(item => blobs.get(item.id)!)], { type: 'application/octet-stream' });
+  return new Blob([prefix.buffer, header, ...assets.map(item => blobs.get(item.id)!)], { type: 'application/octet-stream' });
 }
 
-export async function readAssetCompanion(file: Blob) {
-  if (file.size < 4 || file.size > 4 + maxHeader + MAX_ARCHIVE_BYTES) throw new Error('Invalid asset companion size.');
+async function companionHeader(file: Blob, headerLimit: number) {
+  if (file.size < 4 || file.size > 4 + headerLimit + MAX_ARCHIVE_BYTES) throw new Error('Invalid asset companion size.');
   const size = new DataView(await file.slice(0, 4).arrayBuffer()).getUint32(0);
-  if (!size || size > maxHeader || size + 4 > file.size) throw new Error('Invalid asset companion header.');
+  if (!size || size > headerLimit || size + 4 > file.size) throw new Error('Invalid asset companion header.');
   const header: unknown = JSON.parse(await file.slice(4, 4 + size).text());
-  if (!object(header) || !exact(header, 'kind', 'version', 'binding', 'archive') || header.kind !== companionKind ||
-    header.version !== 1 || !validateBinding(header.binding)) throw new Error('Invalid asset companion binding.');
-  const archive = readAssetArchive(header.archive);
+  return { header, offset: size + 4 };
+}
+
+async function companionBlobs(file: Blob, archive: AssetArchive, offset: number) {
   const blobs = new Map<string, Blob>();
-  let offset = size + 4;
   for (const asset of archive.assets) {
     blobs.set(asset.id, file.slice(offset, offset + asset.byteLength, asset.mediaType));
     offset += asset.byteLength;
   }
   if (offset !== file.size) throw new Error('Invalid asset companion length.');
   await verifyAssetBlobs(archive, blobs);
-  return { binding: header.binding, archive, blobs };
+  return blobs;
+}
+
+export async function packAssetCompanion(binding: AssetBinding, archive: AssetArchive, blobs: ReadonlyMap<string, Blob>) {
+  if (!validateBinding(binding)) throw new Error('Invalid asset companion binding.');
+  await verifyAssetBlobs(archive, blobs);
+  return companionFile({ kind: companionKind, version: 1, binding, archive }, archive.assets, blobs, maxHeader);
+}
+
+export async function readAssetCompanion(file: Blob) {
+  const { header, offset } = await companionHeader(file, maxHeader);
+  if (!object(header) || !exact(header, 'kind', 'version', 'binding', 'archive') || header.kind !== companionKind ||
+    header.version !== 1 || !validateBinding(header.binding)) throw new Error('Invalid asset companion binding.');
+  const archive = readAssetArchive(header.archive);
+  return { binding: header.binding, archive, blobs: await companionBlobs(file, archive, offset) };
 }
 
 export interface SnapshotAssetArchive {
@@ -184,15 +197,105 @@ export interface SnapshotAssetArchive {
   archive: AssetArchive;
 }
 
-export function snapshotAssetArchive(recording: object, snapshot: { at: number; observedAt: string; rootNodeId: number; css: { refs: { ref: string }[] } }) {
+export interface LinkedAssetBucketKey {
+  captureAt: number;
+  rootNodeId: number;
+  key: `${'aria-controls' | 'aria-owns'}:${string}`;
+}
+
+export interface LinkedAssetBucket {
+  bucket: LinkedAssetBucketKey;
+  assets: ArchivedAsset[];
+  snapshots: (Omit<SnapshotAssetArchive, 'archive'> & { refs: AssetArchive['refs'] })[];
+}
+
+const validTime = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 3_601_000;
+const validNode = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+
+export function readLinkedAssetBucket(value: unknown): LinkedAssetBucket {
+  const invalid = () => { throw new Error('Invalid linked asset archive metadata.'); };
+  if (!object(value) || !exact(value, 'bucket', 'assets', 'snapshots') || !object(value.bucket) ||
+    !exact(value.bucket, 'captureAt', 'rootNodeId', 'key') || !validTime(value.bucket.captureAt) ||
+    !validNode(value.bucket.rootNodeId) || typeof value.bucket.key !== 'string' ||
+    !/^aria-(controls|owns):\S{1,256}$/u.test(value.bucket.key) ||
+    !Array.isArray(value.assets) || value.assets.length > MAX_ARCHIVE_ASSETS ||
+    !Array.isArray(value.snapshots) || !value.snapshots.length || value.snapshots.length > MAX_LINKED_ARCHIVE_SNAPSHOTS) return invalid();
+
+  const assets = readAssetArchive(archiveAssets(value.assets)).assets;
+  const byId = new Map(assets.map(asset => [asset.id, asset]));
+  const used = new Set<string>();
+  const seen = new Set<string>();
+  for (const row of value.snapshots) {
+    if (!object(row) || !exact(row, 'at', 'observedAt', 'rootNodeId', 'refs') || !validTime(row.at) ||
+      row.at < value.bucket.captureAt || !validNode(row.rootNodeId) || typeof row.observedAt !== 'string' ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(row.observedAt) ||
+      !Number.isFinite(Date.parse(row.observedAt)) || !Array.isArray(row.refs) || row.refs.length > MAX_ASSET_REFS) return invalid();
+    const identity = JSON.stringify([row.at, row.observedAt, row.rootNodeId]);
+    if (seen.has(identity)) return invalid();
+    seen.add(identity);
+    const ids = new Set(row.refs.flatMap(ref => object(ref) && typeof ref.assetId === 'string' ? [ref.assetId] : []));
+    readAssetArchive({ version: 1, assets: [...ids].map(id => byId.get(id)), refs: row.refs });
+    for (const id of ids) used.add(id);
+  }
+  if (used.size !== assets.length) return invalid();
+  return value as unknown as LinkedAssetBucket;
+}
+
+function archiveAssets(assets: unknown[]) {
+  return { version: 1 as const, assets: assets as ArchivedAsset[], refs: assets.map((asset, index) =>
+    ({ ref: `a${index + 1}`, assetId: object(asset) ? asset.id as string : '' })) };
+}
+
+const maxBucketHeader = 64 * 1024;
+const validRecordingHash = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+
+export async function packLinkedAssetCompanion(recordingHash: string, value: LinkedAssetBucket, blobs: ReadonlyMap<string, Blob>) {
+  if (!validRecordingHash(recordingHash)) throw new Error('Invalid asset companion binding.');
+  const bucket = readLinkedAssetBucket(value);
+  await verifyAssetBlobs(archiveAssets(bucket.assets), blobs);
+  return companionFile({ kind: companionKind, version: 2, recordingHash, bucket }, bucket.assets, blobs, maxBucketHeader);
+}
+
+export async function readLinkedAssetCompanion(file: Blob) {
+  const { header, offset } = await companionHeader(file, maxBucketHeader);
+  if (!object(header) || !exact(header, 'kind', 'version', 'recordingHash', 'bucket') ||
+    header.kind !== companionKind || header.version !== 2 || !validRecordingHash(header.recordingHash)) {
+    throw new Error('Invalid linked asset companion binding.');
+  }
+  const bucket = readLinkedAssetBucket(header.bucket);
+  return { recordingHash: header.recordingHash, bucket, blobs: await companionBlobs(file, archiveAssets(bucket.assets), offset) };
+}
+
+export function recordingLinkedAssetBucket(recording: object, link: LinkedAssetBucketKey) {
   const entries = (recording as { assetArchives?: unknown }).assetArchives;
   if (!Array.isArray(entries) || entries.length > 4) return undefined;
+  const matching = entries.filter(entry => object(entry) && object(entry.bucket) && entry.bucket.captureAt === link.captureAt &&
+    entry.bucket.rootNodeId === link.rootNodeId && entry.bucket.key === link.key);
+  if (matching.length !== 1) return undefined;
+  try { return readLinkedAssetBucket(matching[0]); }
+  catch { return undefined; }
+}
+
+export function snapshotAssetArchive(recording: object, snapshot: {
+  at: number; observedAt: string; rootNodeId: number; css: { refs: { ref: string }[] }; linked?: LinkedAssetBucketKey;
+}) {
+  const entries = (recording as { assetArchives?: unknown }).assetArchives;
+  if (!Array.isArray(entries) || entries.length > 4) return undefined;
+  const known = new Set(snapshot.css.refs.map(ref => ref.ref));
+  if (snapshot.linked) {
+    const bucket = recordingLinkedAssetBucket(recording, snapshot.linked);
+    const row = bucket?.snapshots.find(item => item.at === snapshot.at && item.observedAt === snapshot.observedAt &&
+      item.rootNodeId === snapshot.rootNodeId);
+    if (!bucket || !row || !row.refs.every(ref => known.has(ref.ref))) return undefined;
+    const referenced = new Set(row.refs.flatMap(ref => 'assetId' in ref ? [ref.assetId] : []));
+    return { version: 1 as const, assets: bucket.assets.filter(asset => referenced.has(asset.id)), refs: row.refs };
+  }
   for (const entry of entries) {
     if (!object(entry) || !exact(entry, 'at', 'observedAt', 'rootNodeId', 'archive') ||
       entry.at !== snapshot.at || entry.observedAt !== snapshot.observedAt || entry.rootNodeId !== snapshot.rootNodeId) continue;
     try {
       const archive = readAssetArchive(entry.archive);
-      const known = new Set(snapshot.css.refs.map(ref => ref.ref));
       if (archive.refs.every(ref => known.has(ref.ref))) return archive;
     } catch { /* A malformed optional archive must not hide the original snapshot. */ }
   }

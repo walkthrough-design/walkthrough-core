@@ -2,8 +2,8 @@ import { describe, expect, test } from 'bun:test';
 import { MAX_PANEL_STATES, MAX_PANEL_STATE_BYTES, applyPanelState } from './interaction';
 import { MAX_SVG_BYTES, MAX_SVG_NODES, MAX_SVG_VALUE } from './svg';
 import { DEEP_EVIDENCE_TAG, splitSelectors, type DeepEvidence } from './component-css';
-import { deepEvidenceAt, followedStates, joinCaptureDocuments, readDeepEvidence, readFollowPayload, readReplayEvent } from './recording';
-import { DEEP_STATE_TAG, type FollowPayload } from './follow';
+import { deepEvidenceAt, followedStates, joinCaptureDocuments, linkedEvidence, listDeepEvidence, readDeepEvidence, readFollowPayload, readReplayEvent } from './recording';
+import { DEEP_STATE_TAG, type FollowPayload, type FollowStateV1, type FollowWireState } from './follow';
 import { MAX_EVENTS, MAX_STRUCTURE_NODES, adjacentStep, buildInteraction, createExport, getControlKey, getReplaySteps, readRecording, readRemix, recordingHash, parseRecording, sanitizeReplayEvents, type CapturedStructure, type ElementEvidence, type PanelEvidence, type Recording, type Remix, type Selection } from './index';
 import { MOTION_TAG, isMotionSample, motionTime, type MotionSample } from './motion';
 import { initialReplayTime, observationReplayTime } from './timeline';
@@ -704,6 +704,48 @@ describe('deep evidence', () => {
   });
   const tagged = (timestamp: number, payload: unknown) => ({ type: 5, timestamp, data: { tag: DEEP_EVIDENCE_TAG, payload } });
 
+  test('linked panel revisions bind to a followed mount of their pick, in order, within the bucket limits', () => {
+    const mount = (at: number, key: string, panelRoot: number) => ({ type: 5, timestamp: at, data: { tag: DEEP_STATE_TAG, payload: {
+      version: 2, kind: 'observed-state', captureAt: 10, rootNodeId: 4, at, settled: true, waitedMs: 150, coalesced: 1, stylesFrom: 0, styles: [],
+      targets: [{ key, full: [{ nodeId: panelRoot, parentId: null, tag: 'div', text: '', attributes: {}, styles: [] }] }] } } });
+    const link = (key: string, mountAt: number, revision: number) => ({ captureAt: 10, rootNodeId: 4, key: key as 'aria-controls:m', mountAt, revision });
+    const revision = (root: number, at: number, key: string, mountAt: number, number: number) => ({ ...evidence(root, at), linked: link(key, mountAt, number) });
+    expect(readDeepEvidence(revision(20, 50, 'aria-controls:m', 40, 1)).linked!.revision).toBe(1);
+    for (const bad of [
+      { ...evidence(20, 50), linked: { ...link('aria-controls:m', 40, 1), extra: 1 } },
+      revision(20, 50, 'root', 40, 1), revision(20, 50, 'aria-controls:m', 60, 1), revision(20, 50, 'aria-controls:m', 40, 0),
+      revision(20, 50, 'aria-controls:m', 40, 9), { ...evidence(4, 50), linked: link('aria-controls:m', 40, 1) },
+    ]) expect(() => readDeepEvidence(bad)).toThrow();
+    const rootState = { type: 5, timestamp: 20, data: { tag: DEEP_STATE_TAG, payload: {
+      version: 2, kind: 'observed-state', captureAt: 10, rootNodeId: 4, at: 20, settled: true, waitedMs: 150, coalesced: 0, stylesFrom: 0, styles: [],
+      targets: [{ key: 'root', full: [{ nodeId: 4, parentId: null, tag: 'div', text: '', attributes: {}, styles: [] }] }] } } };
+    const events = [
+      tagged(10, evidence(4, 10)), rootState,
+      mount(40, 'aria-controls:m', 20), tagged(50, revision(20, 50, 'aria-controls:m', 40, 1)), tagged(60, revision(20, 60, 'aria-controls:m', 40, 2)),
+      // Remount of the same key: a new element, its own mount, the bucket count goes on.
+      mount(70, 'aria-controls:m', 30), tagged(80, revision(30, 80, 'aria-controls:m', 70, 3)),
+      // Not bound: no such mount, the wrong panel root for the mount, a revision gap.
+      tagged(90, revision(30, 90, 'aria-controls:m', 65, 4)), tagged(91, revision(31, 91, 'aria-controls:m', 70, 4)), tagged(92, revision(30, 92, 'aria-controls:m', 70, 6)),
+      // Three more panels: the fourth bucket is over the limit.
+      mount(100, 'aria-controls:b', 40), tagged(101, revision(40, 101, 'aria-controls:b', 100, 1)),
+      mount(102, 'aria-owns:c', 41), tagged(103, revision(41, 103, 'aria-owns:c', 102, 1)),
+      mount(104, 'aria-controls:d', 42), tagged(105, revision(42, 105, 'aria-controls:d', 104, 1)),
+    ] as never[];
+    const bound = linkedEvidence({ events }, { at: 10, rootNodeId: 4 });
+    expect(bound.map(item => [item.linked!.key, item.at, item.linked!.revision])).toEqual([
+      ['aria-controls:m', 50, 1], ['aria-controls:m', 60, 2], ['aria-controls:m', 80, 3], ['aria-controls:b', 101, 1], ['aria-owns:c', 103, 1]]);
+    expect(listDeepEvidence({ events }).map(item => item.at)).toEqual([10, 50, 60, 80, 101, 103]);
+    // Another pick (another capture time) binds none of them.
+    expect(linkedEvidence({ events }, { at: 11, rootNodeId: 4 })).toEqual([]);
+    // A follow without its pick in the recording binds nothing.
+    expect(linkedEvidence({ events: events.slice(1) }, { at: 10, rootNodeId: 4 })).toEqual([]);
+    expect(linkedEvidence({ events: events.filter(event => event !== rootState) }, { at: 10, rootNodeId: 4 })).toEqual([]);
+    // A mount after the follow stops rebuilding (a style dictionary gap) binds nothing; the ones before still do.
+    const gap = { ...(mount(95, 'aria-controls:z', 50) as { data: { payload: object } }), data: { tag: DEEP_STATE_TAG, payload: { ...(mount(95, 'aria-controls:z', 50) as { data: { payload: object } }).data.payload, stylesFrom: 3 } } };
+    const broken = [...events.slice(0, 7), gap, tagged(96, revision(50, 96, 'aria-controls:z', 95, 1)), mount(97, 'aria-controls:y', 51), tagged(98, revision(51, 98, 'aria-controls:y', 97, 1))] as never[];
+    expect(linkedEvidence({ events: broken }, { at: 10, rootNodeId: 4 }).map(item => item.at)).toEqual([50, 60, 80]);
+  });
+
   test('the payload is checked exactly and holds no resource address', () => {
     expect(readDeepEvidence(evidence(4, 10)).rootNodeId).toBe(4);
     for (const bad of [
@@ -807,7 +849,7 @@ describe('followed component states', () => {
       { documentId: 'doc-b', sequence: 1, events: [snapshot(start + 2000), tagged(start + 2600, DEEP_STATE_TAG, state(4, 400, 2600, 'C'))], observations: [] },
     ] as never);
     const payloads = joined.events.filter(event => event.type === 5).map(event => (event.data as { payload: FollowPayload }).payload);
-    const [a, b, close, c] = payloads as [Extract<FollowPayload, { kind: 'observed-state' }>, Extract<FollowPayload, { kind: 'observed-state' }>, FollowPayload, Extract<FollowPayload, { kind: 'observed-state' }>];
+    const [a, b, close, c] = payloads as [FollowStateV1, FollowStateV1, FollowPayload, FollowStateV1];
     expect([a.captureAt, a.at, a.after!.at, b.at, close.at]).toEqual([150, 250, 245, 350, 450]);
     expect(a.rootNodeId).toBe(b.rootNodeId);
     expect(c.rootNodeId).not.toBe(a.rootNodeId);
@@ -821,5 +863,91 @@ describe('followed component states', () => {
     // The second document's root is a different node: it never joins the first pick.
     expect(followedStates(recording, { at: 150, rootNodeId: c.rootNodeId }).states.map(item => item.structure.nodes[1]!.text)).toEqual(['C']);
     expect(followedStates({ events: [snapshot(start) as never] }, { at: 150, rootNodeId: 1 })).toEqual({ states: [], end: undefined });
+  });
+});
+
+describe('followed component states, version 2', () => {
+  const tagged = (timestamp: number, tag: string, payload: unknown) => ({ type: 5, timestamp, data: { tag, payload } });
+  const node = (nodeId: number, parentId: number | null, children: number[], text = '', styles: number[] = [0]) => ({ nodeId, parentId, tag: 'div', text, content: [...(text ? [{ text }] : []), ...children.map(id => ({ nodeId: id }))], attributes: {}, styles });
+  const wire = (at: number, targets: FollowWireState['targets'], styles: [string, string][] = [], stylesFrom = 0, extra: Partial<FollowWireState> = {}): FollowWireState =>
+    ({ version: 2, kind: 'observed-state', captureAt: 10, rootNodeId: 4, at, settled: true, waitedMs: 150, coalesced: 1, stylesFrom, styles, targets, ...extra });
+  const root = { key: 'root' as const, full: [node(4, null, [])] };
+  const panelA = [node(20, null, [21, 22]), node(21, 20, [], 'Components'), node(22, 20, [], 'Preview A', [0, 1])];
+  const sequence = [
+    wire(20, [root], [['display', 'block']]),
+    wire(40, [{ key: 'aria-controls:menu', full: panelA }], [['opacity', '1']], 1),
+    // A swap: one node's text changes, one node is added, the children reorder.
+    wire(60, [{ key: 'aria-controls:menu', truncated: false, upsert: [node(20, null, [23, 21, 22]), node(22, 20, [], 'Preview B', [0, 1]), node(23, 20, [], 'New')] }], [], 2),
+    wire(80, [{ key: 'aria-controls:menu', truncated: false, removed: [23], upsert: [node(20, null, [21, 22])] }], [], 2),
+    wire(100, [{ key: 'aria-controls:menu', absent: true }], [], 2),
+    // Remounted under the same id: a new element, new node ids, full again.
+    wire(120, [{ key: 'aria-controls:menu', full: [node(30, null, [31]), node(31, 30, [], 'Again')] }], [], 2),
+    wire(140, [{ key: 'aria-controls:menu', omitted: { reason: 'state-bytes', bytes: 170_000 } }], [], 2, { settled: false, waitedMs: 1000 }),
+  ];
+
+  test('rebuilds full structures from a base, deltas, absence, remount and omission', () => {
+    for (const item of sequence) expect(readFollowPayload(item).kind).toBe('observed-state');
+    const recording = { events: sequence.map(item => tagged(item.at, DEEP_STATE_TAG, item)) } as never;
+    const { states } = followedStates(recording, { at: 10, rootNodeId: 4 });
+    const panel = (index: number) => states[index]!.panels.map(item => item.structure.nodes.map(n => n.text || n.nodeId));
+    expect(states.map(item => item.at)).toEqual([20, 40, 60, 80, 100, 120, 140]);
+    expect(panel(0)).toEqual([]);
+    expect(panel(1)).toEqual([[20, 'Components', 'Preview A']]);
+    expect(panel(2)).toEqual([[20, 'New', 'Components', 'Preview B']]);
+    expect(panel(3)).toEqual([[20, 'Components', 'Preview B']]);
+    expect(panel(4)).toEqual([]);
+    expect(panel(5)).toEqual([[30, 'Again']]);
+    expect(panel(6)).toEqual([]);
+    expect(states[6]).toMatchObject({ settled: false, waitedMs: 1000, omittedPanels: [{ key: 'aria-controls:menu', reason: 'state-bytes', bytes: 170_000 }] });
+    expect(states[1]!.panels[0]).toMatchObject({ relation: 'aria-controls', targetId: 'menu' });
+    expect(states[2]!.panels[0]!.structure.nodes[3]!.styles).toEqual({ display: 'block', opacity: '1' });
+    expect(states[0]!.structure.nodes[0]!.nodeId).toBe(4);
+  });
+
+  test('a broken sequence keeps the states before the break and says why, never a guess', () => {
+    const decode = (items: FollowWireState[]) => followedStates({ events: items.map(item => tagged(item.at, DEEP_STATE_TAG, item)) } as never, { at: 10, rootNodeId: 4 });
+    const broken = (items: FollowWireState[]) => { const result = decode(items); return [result.states.length, result.broken?.at, result.broken?.reason]; };
+    expect(broken([sequence[0]!, { ...sequence[2]!, stylesFrom: 1 }, sequence[3]!])).toEqual([1, 60, expect.stringContaining('before its full structure')]);
+    expect(broken([sequence[0]!, { ...sequence[1]!, stylesFrom: 5 }])).toEqual([1, 40, expect.stringContaining('skip a style')]);
+    expect(broken([sequence[0]!, wire(40, [{ key: 'aria-controls:menu', full: [node(20, null, [], '', [9])] }], [], 1)])).toEqual([1, 40, expect.stringContaining('unknown style')]);
+    expect(broken([sequence[0]!, sequence[1]!, wire(60, [{ key: 'aria-controls:menu', truncated: false, upsert: [node(24, 99, [])] }], [], 2)])).toEqual([2, 60, expect.stringContaining('one tree')]);
+    // A delta that rebuilds a tree the structure rules reject (a script node) stops the sequence too.
+    expect(broken([sequence[0]!, sequence[1]!, wire(60, [{ key: 'aria-controls:menu', truncated: false, upsert: [node(20, null, [21, 22, 25]), { ...node(25, 20, []), tag: 'h1' }] }], [], 2)])[0]).toBe(3);
+    expect(decode(sequence).broken).toBeUndefined();
+  });
+
+  test('malformed version 2 payloads are rejected', () => {
+    const bad: unknown[] = [
+      { ...sequence[0]!, cause: 'x' },
+      { ...sequence[0]!, styles: [['background-image', 'url(https://x.test/a.png)']] },
+      { ...sequence[0]!, styles: [['display', 'url(https://x.test/a.png)']] },
+      { ...sequence[0]!, targets: [] },
+      { ...sequence[0]!, targets: [root, root] },
+      { ...sequence[0]!, targets: [{ key: 'root', absent: true }] },
+      { ...sequence[0]!, targets: [{ key: 'root', full: [node(5, null, [])] }] },
+      { ...sequence[0]!, targets: [root, { key: 'menu', full: panelA }] },
+      { ...sequence[0]!, targets: [root, { key: 'aria-controls:menu', full: panelA, removed: [1] }] },
+      { ...sequence[0]!, targets: [root, { key: 'aria-controls:menu', full: [{ ...node(20, null, []), styles: [2, 1] }] }] },
+      { ...sequence[0]!, targets: [root, { key: 'aria-controls:menu', full: [{ ...node(20, null, []), tag: 'script' }] }] },
+      { ...sequence[0]!, targets: [root, { key: 'aria-controls:menu', omitted: { reason: 'too-big', bytes: 1 } }] },
+      { ...sequence[0]!, settled: 'yes' },
+    ];
+    for (const item of bad) expect(() => readReplayEvent(tagged(1, DEEP_STATE_TAG, item))).toThrow();
+  });
+
+  test('joined documents remap version 2 node ids and times', () => {
+    const start = 1_000_000;
+    const snapshot = (timestamp: number) => ({ type: 2, timestamp, data: { node: { id: 1, type: 0, childNodes: [] }, initialOffset: { top: 0, left: 0 } } });
+    const shifted = sequence.slice(0, 4).map(item => ({ ...item, captureAt: 400, at: item.at + 400 }));
+    const joined = joinCaptureDocuments(start, 9000, [
+      { documentId: 'doc-a', sequence: 0, events: [snapshot(start + 250), ...shifted.map(item => tagged(start + item.at, DEEP_STATE_TAG, item))], observations: [] },
+    ] as never);
+    const payloads = joined.events.filter(event => event.type === 5).map(event => (event.data as { payload: FollowWireState }).payload);
+    const rootNodeId = payloads[0]!.rootNodeId;
+    const { states } = followedStates({ events: joined.events }, { at: 150, rootNodeId });
+    expect(states.map(item => item.at)).toEqual([170, 190, 210, 230]);
+    expect(states[3]!.panels[0]!.structure.nodes.map(n => n.text || 'panel')).toEqual(['panel', 'Components', 'Preview B']);
+    const ids = states[2]!.panels[0]!.structure.nodes.map(n => n.nodeId);
+    expect(payloads[3]!.targets[0]!.removed).toEqual([ids[1]]);
   });
 });

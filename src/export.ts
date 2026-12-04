@@ -111,7 +111,7 @@ export function createExport(recording: Recording, selection: Selection, format:
     ...(selection.nodeOverrides ? { previewEditsByNode: Object.fromEntries(Object.entries(selection.nodeOverrides).filter(([id]) => Number(id) === element.nodeId || includeStructure && selection.structure?.nodes.some(node => node.nodeId === Number(id))).map(([id, values]) => [id, inert(Object.fromEntries(Object.entries(values).filter(([key]) => isMotion(key) ? options.animations : options.styles)))])) } : {}),
     ...(selection.structure && includeStructure ? { structure: { at: selection.at, provenance: 'recomputed', ...structureData(selection.structure) } } : {}),
     ...(interaction ? { interaction } : {}),
-    ...(followed && (followed.states.length || followed.end) ? { followedStates: followed } : {}),
+    ...(followed && (followed.states.length || followed.end || followed.broken) ? { followedStates: followed } : {}),
     ...(deepEvidence ? { deepEvidence: { ...deepEvidence, ...(assetArchive ? { assetArchive } : {}) } } : {}),
     gaps: [...recording.gaps, viewportGap, ...(selection.structure ? ['Selected structure is recomputed in replay. External assets, original handlers and unvisited states are not recovered.', ...(selection.structure.truncated ? ['Selected structure is partial; capture limits omitted some nodes or text.'] : [])] : [])],
   };
