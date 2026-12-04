@@ -40,6 +40,7 @@ export async function screenshot(recording: Recording, at: number, nodeId?: numb
   let closing: Promise<void> | undefined;
   let closeFailed = false;
   let launching = false;
+  let launchCleanupPending = false;
   const close = () => {
     if (!browser) return;
     return closing ??= Promise.resolve().then(() => browser!.close()).catch(() => { closeFailed = true; });
@@ -57,7 +58,11 @@ export async function screenshot(recording: Recording, at: number, nodeId?: numb
       checkCancelled(signal);
       next('launch');
       launching = true;
-      browser = await chromium.launch({ headless: true, timeout: timeoutMs }).catch(() => { checkCancelled(signal); throw new ToolError('BROWSER_UNAVAILABLE', 'Chromium could not start.', 'Run bunx playwright install chromium in the Walkthrough project.'); }).finally(() => { launching = false; });
+      browser = await chromium.launch({ headless: true, timeout: timeoutMs }).catch(() => {
+        if (launchCleanupPending) report('complete');
+        checkCancelled(signal);
+        throw new ToolError('BROWSER_UNAVAILABLE', 'Chromium could not start.', 'Run bunx playwright install chromium in the Walkthrough project.');
+      }).finally(() => { launching = false; });
       // A launch already in progress cannot be aborted; close its eventual browser too.
       if (signal.aborted) {
         void close()?.then(() => report(closeFailed ? 'failed' : 'complete'));
@@ -100,7 +105,7 @@ export async function screenshot(recording: Recording, at: number, nodeId?: numb
     signal.removeEventListener('abort', onAbort);
     stage = 'cleanup'; stageStarted = performance.now();
     const pending = close();
-    if (!pending && launching) report('pending');
+    if (!pending && launching) { launchCleanupPending = true; report('pending'); }
     if (pending) {
       let timer: ReturnType<typeof setTimeout>;
       const finished = await Promise.race([pending.then(() => true), new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), 1000); })]);

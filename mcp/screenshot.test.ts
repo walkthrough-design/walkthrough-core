@@ -65,3 +65,22 @@ for (const outcome of ['resolve', 'reject'] as const) test(`timeout bounds respo
     expect(JSON.stringify(diagnostics)).not.toContain('private');
   } finally { finish(); launch.mockRestore(); }
 });
+
+for (const outcome of ['resolve', 'reject'] as const) test(`launch ${outcome} after the deadline ends pending cleanup without rendering`, async () => {
+  let resolve!: (browser: Browser) => void, reject!: (error: Error) => void;
+  const pending = new Promise<Browser>((yes, no) => { resolve = yes; reject = no; });
+  const launch = spyOn(chromium, 'launch').mockReturnValue(pending);
+  let closes = 0, contexts = 0;
+  const browser = { async close() { closes++; }, async newContext() { contexts++; throw new Error('Must not render after timeout'); } } as unknown as Browser;
+  const diagnostics: ScreenshotDiagnostic[] = [];
+  try {
+    await expect(screenshot(fixture(), 3509, undefined, undefined, 30, d => diagnostics.push(d))).rejects.toMatchObject({ code: 'TIMEOUT' });
+    expect(diagnostics.at(-1)).toMatchObject({ stage: 'cleanup', status: 'pending' });
+    if (outcome === 'resolve') resolve(browser); else reject(new Error('Opaque launch error /private/secret'));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(closes).toBe(outcome === 'resolve' ? 1 : 0);
+    expect(contexts).toBe(0);
+    expect(diagnostics.at(-1)).toMatchObject({ stage: 'cleanup', status: 'complete' });
+    expect(JSON.stringify(diagnostics)).not.toContain('private');
+  } finally { resolve(browser); launch.mockRestore(); }
+});
