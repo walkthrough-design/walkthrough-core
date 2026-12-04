@@ -48,3 +48,16 @@ The `deepEvidence` section is the snapshot at its recorded `at`. When enabled, t
 A linked panel revision reports `linked` in the capture index, summary and full snapshot. The link identifies the original pick, the panel key, its mount and the revision within that panel. Use the revision's own node and timestamp to see its exact asset refs and outcomes. The same ref name can identify a different asset in another revision. Asset bytes remain in the local companion.
 
 The `followedStates` section gives reconstructed states in time order. New captures can report whether each state settled and how many changes were folded into it. See the summary for budget omissions, linked-panel limits and a broken sequence. A broken sequence exports its valid prefix.
+
+## Find evidence for implementation
+
+1. Call `list_recordings` and `get_recording_steps` to find the trigger. Keep the exact recording selector, node ID and evidence time.
+2. Call `inspect_interaction` with `view=overview`. It lists the captured trigger and panel, timelines with preview text, linked capture selectors, representative motion tracks and SVG roots. State times and nearby events express observed order. They do not prove which input caused a change.
+3. Call `view=state` with the overview's `stateSource` (`followed` or `panel`) and zero-based `stateIndex`. Choose `stateTarget` from the followed state if needed. This reconstructs the state on the server. Each page is an independent JSON object with complete nodes. Continue with the returned node `nextOffset` and the state page's `revision`, keeping the state selector and target fixed. Omitted panel states cannot be fetched.
+4. Call `view=node` with `focusNodeId` to inspect targeted styles, motion, SVG geometry and asset refs. For the CSS of a linked panel capture, use that capture's own `nodeId` and `at` as the selection. A filtered node result says what it leaves out. Use the existing raw section pages if exact complete data is needed.
+
+Local stdio can also read a matching exported `.walkthrough-assets` file from the configured recordings folder. Call `view=asset` with the exact snapshot and an `assetRef` listed by `view=node`. If needed, use the returned companion filenames to set `companionFile`. The tool validates the recording hash, matching revision and asset digest. Each base64 chunk can be decoded on its own. Continue by byte offset and concatenate decoded bytes. Hosted MCP returns authorized archive metadata only. An absent companion or uncaptured asset is a gap and does not trigger a network request.
+
+Each linked revision in `overview.linkedCaptures` includes bounded examples of its asset refs, digests and outcomes. Use the exact `allAssets` selector to list every available ref and archived asset for that snapshot. This view returns separate JSON pages indexed by ref. Continue with its `nextOffset` and `revision`. A linked snapshot and its followed state can contain different nodes. An out-of-scope node error says which snapshot root to inspect and does not establish that assets are absent.
+
+In node motion results, `sampleAtMs` is the elapsed recording time. `animationTimeMs` is the position on the animation timeline. A sampled duration or a node in one snapshot does not establish the node's lifetime.

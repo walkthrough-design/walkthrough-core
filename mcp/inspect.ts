@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import type { FollowEnd, FollowState } from '../src/follow';
-import type { DeepEvidence } from '../src/component-css';
+import type { Recording } from '../src/index';
+import { semanticInspection, type SemanticEvidence } from './semantic-inspection';
 import type { BehaviorSummary } from '../src/behavior-summary';
 import { MAX_TEXT_RESULT_BYTES, result, ToolError } from './results';
 
@@ -10,14 +10,18 @@ const offset = z.number().int().nonnegative();
 const revision = z.string().regex(/^[a-f0-9]{64}$/);
 const maxPageUnits = 32_768;
 export const inspectPaging = {
-  view: z.enum(['full', 'summary', 'page']).default('full'),
+  view: z.enum(['full', 'summary', 'page', 'overview', 'state', 'node', 'assets', 'asset']).default('full').describe('Start with overview for a tool-friendly interaction index. Read a reconstructed state or one node next.'),
   section: sections.optional(),
-  stateIndex: offset.optional().describe('Required with section=panelState; zero-based index from summary.panelStates.'),
-  offset: offset.default(0).describe('Use page.nextOffset to resume. Offsets count UTF-16 code units.'),
+  stateIndex: offset.optional().describe('A zero-based index from overview.followed.states or overview.panelChanges.states, or from summary.panelStates for the legacy panelState section.'),
+  stateSource: z.enum(['followed', 'panel']).optional().describe('With view=state or a state-scoped view=node, the timeline holding the requested index.'),
+  stateTarget: z.string().max(280).optional().describe('Exact target key from the followed state. Defaults to its first panel, then root.'),
+  focusNodeId: offset.optional().describe('With view=node, the node within the selected interaction, snapshot or state.'),
+  nodeLimit: z.number().int().min(1).max(64).default(16).describe('Maximum nodes per reconstructed state page.'),
+  offset: offset.default(0).describe('Use the returned nextOffset. Legacy view=page counts UTF-16 code units. View=state counts nodes. View=assets counts snapshot refs.'),
   limit: z.number().int().min(2).max(maxPageUnits).default(16_384).describe('Maximum UTF-16 code units per page.'),
   revision: revision.optional().describe('Pass the revision from the summary or the previous page. Required on continuation.'),
 };
-export const inspectPagingHelp = 'Large evidence returns a summary of omitted sections and visited panel states, with a behaviorSummary when available. Use view=page with a listed section. Concatenate page.chunk in nextOffset order and parse JSON after all chunks arrive. Keep the selection, format and include options the same, and pass the revision. For text encoding, use the concatenated text as-is.';
+export const inspectPagingHelp = 'Start with view=overview to find the trigger, panel, observed states, exact selectors and linked captures. Use view=state for independent JSON node pages or view=node for matching CSS, SVG, motion and asset refs. Use view=assets at a linked snapshot root for its exact archive list. Large legacy evidence returns a summary of omitted sections and visited panel states, with a behaviorSummary when available. Use view=page with a listed section. Concatenate page.chunk in nextOffset order and parse JSON after all chunks arrive. Keep the selection, format and include options the same, and pass the revision. For text encoding, use the concatenated text as-is.';
 const captureLink = z.object({
   captureAt: z.number(), rootNodeId: offset, key: z.string(), mountAt: z.number(), revision: z.number().int().min(1).max(8),
 }).optional();
@@ -27,6 +31,11 @@ export const deepCaptureIndex = z.object({
 }).optional().describe('Live component snapshots and bound panel revisions, separate from recorded interaction steps.');
 
 export const inspectPagingOutput = {
+  assets: z.record(z.string(), z.unknown()).optional(),
+  asset: z.record(z.string(), z.unknown()).optional(),
+  overview: z.record(z.string(), z.unknown()).optional(),
+  state: z.record(z.string(), z.unknown()).optional(),
+  node: z.record(z.string(), z.unknown()).optional(),
   summary: z.object({
     revision, nodeId: z.number().optional(), at: z.number().optional(),
     triggerNodeId: z.number().optional(), panelNodeId: z.number().optional(),
@@ -53,38 +62,20 @@ export const inspectPagingOutput = {
 
 type Paging = z.output<z.ZodObject<typeof inspectPaging>>;
 type Section = z.infer<typeof sections>;
-type TextChange = { text?: string; content?: Array<{ text?: string; nodeId?: number }> };
-type Evidence = {
-  source?: { at?: number };
-  element?: { nodeId?: number };
-  structure?: unknown;
-  motionTimeline?: unknown;
-  behaviorSummary?: BehaviorSummary;
-  deepEvidence?: DeepEvidence;
-  followedStates?: { states: FollowState[]; end?: FollowEnd; broken?: { at: number; reason: string } };
-  gaps?: unknown;
-  interaction?: {
-    trigger?: { element?: { nodeId?: number } };
-    panel?: { element?: { nodeId?: number } };
-    gaps?: unknown;
-    checkpoints?: Array<{ at: number; state: 'closed' | 'open' | 'unknown' }>;
-    structure?: unknown;
-    svg?: unknown;
-    events?: unknown;
-    panelStates?: {
-      baseAt: number;
-      states: Array<{ at: number; nodes: number; truncated: boolean; added: TextChange[]; changed: TextChange[]; removed: unknown[] }>;
-      omitted: Array<{ from: number; to: number; count: number; reason: string }>;
-    };
-  };
-};
+type Evidence = SemanticEvidence & { behaviorSummary?: BehaviorSummary };
 
 const recovery = 'Use inspect_interaction with view=summary, then view=page for a listed section.';
 // Reserve room for the standard JSON-RPC response envelope around the checked tool result.
 const inspectBudget = MAX_TEXT_RESULT_BYTES - 1024;
 
-export function inspectResult(exported: string, format: 'json' | 'prompt' | 'css', paging: Paging, hosted = false) {
+export function inspectResult(exported: string, format: 'json' | 'prompt' | 'css', paging: Paging, hosted = false, recording?: Recording) {
   const evidence = format === 'json' ? JSON.parse(exported) as Evidence : undefined;
+  if (paging.view === 'asset') throw new ToolError('ASSET_LOCAL_ONLY', 'Asset companion bytes are available only in the local stdio server.', 'Use view=node for authenticated archive metadata. Keep the companion with your local recording.');
+  if (['overview', 'state', 'node', 'assets'].includes(paging.view)) {
+    if (!evidence) throw new ToolError('FORMAT_UNSUPPORTED', 'Semantic inspection requires JSON.', 'Use format=json for overview, state or node.');
+    const revision = createHash('sha256').update(format).update(exported).digest('hex');
+    return semanticInspection(evidence, paging, revision, recording);
+  }
   if (paging.view === 'full') {
     const full = evidence ? { ...(hosted ? {} : { format }), evidence } : { format, text: exported };
     try {
@@ -113,7 +104,7 @@ export function inspectResult(exported: string, format: 'json' | 'prompt' | 'css
       checkpoints: interaction?.checkpoints?.map(({ at, state }) => ({ at, state })) ?? [], panelStateBaseAt: panelStates?.baseAt,
       panelStates: panelStates?.states.map((state, index) => {
         const text = [...state.changed, ...state.added].flatMap(node => node.text
-          ? [node.text] : (node.content ?? []).flatMap(part => part.text ? [part.text] : []))
+          ? [node.text] : (node.content ?? []).flatMap(part => 'text' in part && part.text ? [part.text] : []))
           .slice(0, 3).map(value => value.slice(0, 80).replace(/[\uD800-\uDBFF]$/, ''));
         return {
           index, at: state.at, nodes: state.nodes, truncated: state.truncated,

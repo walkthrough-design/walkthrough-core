@@ -277,6 +277,19 @@ export function recordingLinkedAssetBucket(recording: object, link: LinkedAssetB
   catch { return undefined; }
 }
 
+export function snapshotAssetOmission(recording: object, snapshot: {
+  at: number; observedAt: string; rootNodeId: number; linked?: LinkedAssetBucketKey;
+}) {
+  const values = (recording as { assetOmissions?: unknown }).assetOmissions;
+  if (!Array.isArray(values) || values.length > 64) return undefined;
+  const link = snapshot.linked;
+  const match = values.some(item => object(item) && item.reason === 'slot-limit' && item.at === snapshot.at &&
+    item.observedAt === snapshot.observedAt && item.rootNodeId === snapshot.rootNodeId &&
+    (link ? object(item.linked) && item.linked.key === link.key && item.linked.captureAt === link.captureAt &&
+      item.linked.rootNodeId === link.rootNodeId : item.linked === undefined));
+  return match ? 'slot-limit' as const : undefined;
+}
+
 export function snapshotAssetArchive(recording: object, snapshot: {
   at: number; observedAt: string; rootNodeId: number; css: { refs: { ref: string }[] }; linked?: LinkedAssetBucketKey;
 }) {
