@@ -2,7 +2,7 @@ import { Replayer } from 'rrweb';
 import { createMotionReplay, initialReplayTime, sanitizeReplayEvents, type Recording } from '../src/index';
 
 // Bundled into an isolated, offline browser page by screenshot.ts, never run in Node.
-export async function render(recording: Recording, at: number, nodeId?: number) {
+export async function render(recording: Pick<Recording, 'events' | 'duration'>, at: number, nodeId?: number) {
   const player = new Replayer(sanitizeReplayEvents(recording.events), {
     root: document.body, mouseTail: false, showWarning: false, showDebug: false,
     UNSAFE_replayCanvas: false, skipInactive: false,

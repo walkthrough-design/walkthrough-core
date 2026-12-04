@@ -8,7 +8,10 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { createExport, recordingHash, type Recording, type Remix } from '../src/index';
 import { MAX_IMAGE_RESULT_BYTES, MAX_TEXT_RESULT_BYTES, result, safely, ToolError } from './results';
 import { capturedSelection } from '../context';
-import { screenshot } from './screenshot';
+import { screenshot, type ScreenshotDiagnostic } from './screenshot';
+import * as screenshots from './screenshot';
+import { createServer } from './server';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { chromium } from '@playwright/test';
 
 let directory: string;
@@ -208,3 +211,30 @@ test('cancelling while Chromium launches closes the eventual browser; total dead
   } finally { spy.mockRestore(); }
   await expect(screenshot(source, 100, 6, undefined, 1)).rejects.toMatchObject({ code: 'TIMEOUT' });
 }, 30000);
+
+
+test('stdio tool keeps screenshot busy until deferred browser cleanup completes', async () => {
+  const server = await createServer(folder);
+  const peer = new Client({ name: 'cleanup-test', version: '1' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(a), peer.connect(b)]);
+  let notify!: (value: ScreenshotDiagnostic) => void;
+  const spy = spyOn(screenshots, 'screenshot').mockImplementation(async (_recording, _at, _nodeId, _signal, _timeout, diagnostic) => {
+    notify = diagnostic!;
+    notify({ stage: 'cleanup', status: 'pending', elapsedMs: 1, stageMs: 1 });
+    throw new ToolError('TIMEOUT', 'Synthetic timeout', 'Retry later');
+  });
+  const call = () => peer.callTool({ name: 'get_replay_screenshot', arguments: { file: 'menu.json', at: 100 } }) as Promise<CallToolResult>;
+  try {
+    expect(failure(await call()).code).toBe('TIMEOUT');
+    expect(failure(await call()).code).toBe('BUSY');
+    expect(spy).toHaveBeenCalledTimes(1);
+    notify({ stage: 'cleanup', status: 'failed', elapsedMs: 2, stageMs: 2 });
+    expect(failure(await call()).code).toBe('BUSY');
+    expect(spy).toHaveBeenCalledTimes(1);
+    notify({ stage: 'cleanup', status: 'complete', elapsedMs: 2, stageMs: 2 });
+    expect(failure(await call()).code).toBe('TIMEOUT');
+    expect(spy).toHaveBeenCalledTimes(2);
+    notify({ stage: 'cleanup', status: 'complete', elapsedMs: 2, stageMs: 2 });
+  } finally { spy.mockRestore(); await peer.close(); await server.close(); }
+});

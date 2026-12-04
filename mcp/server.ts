@@ -139,10 +139,15 @@ export async function createServer(directory: string) {
   }, ({ file, at, nodeId }, extra) => { const signal = requestSignal(extra.signal); return safely(signal, async () => {
     if (screenshotBusy) throw new ToolError('BUSY', 'A screenshot is already rendering.', 'Retry after the current screenshot completes.', true);
     screenshotBusy = true;
+    let cleanupPending = false, responseDone = false;
     try {
-      const shot = await screenshot(await recording(file, signal), at, nodeId, signal);
+      const shot = await screenshot(await recording(file, signal), at, nodeId, signal, undefined, diagnostic => {
+        if (diagnostic.stage !== 'cleanup') return;
+        cleanupPending = diagnostic.status !== 'complete';
+        if (responseDone && !cleanupPending) screenshotBusy = false;
+      });
       return result({ requestedAt: shot.requestedAt, replayAt: shot.replayAt, provenance: 'recomputed replay image', warnings: shot.warnings, gaps: ['Remote fonts/images, source frames and canvas are not reconstructed. Original page scripts do not run.'] }, 'Retry with nodeId to crop to a smaller visible element, or use inspect_interaction.', shot.image);
-    } finally { screenshotBusy = false; }
+    } finally { responseDone = true; if (!cleanupPending) screenshotBusy = false; }
   }); });
   return server;
 }
