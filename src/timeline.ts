@@ -33,11 +33,14 @@ export function getReplaySteps(recording: Recording): ReplayStep[] {
       continue;
     }
     if (!['click', 'keydown', 'change', 'pointerover'].includes(item.trigger) || item.trigger === 'keydown' && !item.key || item.trigger === 'pointerover' && !item.panel) continue;
-    // The recorder keeps a child and its control; show one step for the same input.
-    const key = item.eventAt === undefined ? `legacy:${index}` : `${item.trigger}:${item.eventAt}`;
+    // Distinct targets that share a millisecond stay separate; child evidence still folds into its control below.
+    const key = item.eventAt === undefined ? `legacy:${index}` : `${item.trigger}:${item.eventAt}:${item.element.nodeId}`;
     const previous = inputs.get(key);
     if (!previous || priority(item) > priority(previous)) inputs.set(key, item);
   }
+  const controls = new Set<string>();
+  for (const item of inputs.values()) if (item.eventAt !== undefined && priority(item) > 0) controls.add(`${item.trigger}:${item.eventAt}`);
+  for (const [key, item] of [...inputs]) if (item.eventAt !== undefined && priority(item) === 0 && controls.has(`${item.trigger}:${item.eventAt}`)) inputs.delete(key);
   for (const item of inputs.values()) {
     const kind = item.trigger === 'keydown' ? 'key' : item.trigger === 'pointerover' ? 'hover' : item.trigger as 'click' | 'change';
     const action = kind === 'key' ? `Press ${item.key}` : kind === 'hover' ? 'Hover' : kind === 'change' ? 'Change' : 'Click';
