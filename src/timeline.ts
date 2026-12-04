@@ -2,7 +2,7 @@ import type { Observation, Recording } from './index';
 
 export interface ReplayStep { at: number; label: string; kind: 'click' | 'key' | 'state' | 'change' | 'hover'; observation: Observation }
 
-export function initialReplayTime(recording: Recording): number {
+export function initialReplayTime(recording: Pick<Recording, 'events' | 'duration'>): number {
   const snapshot = recording.events.find(event => event.type === 2);
   if (!snapshot) return 0;
   let ready;
