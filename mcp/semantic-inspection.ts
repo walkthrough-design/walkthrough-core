@@ -255,12 +255,17 @@ export function semanticInspection(evidence: SemanticEvidence, request: Request,
       const kept = entries.filter(([, value]) => value.length <= 384).slice(0, 16);
       return { ...rule, declarations: Object.fromEntries(kept), omittedDeclarations: entries.length - kept.length };
     }), omittedRules: Math.max(0, rules.length - 4),
-    motion: motion.slice(0, 3).map(sample => ({ ...sample, definition: { ...sample.definition,
+    motion: motion.slice(0, 3).map(sample => ({ ...sample, sampleAtMs: sample.at, animationTimeMs: sample.currentTime, definition: { ...sample.definition,
       keyframes: sample.definition!.keyframes.slice(0, 8).map(frame => Object.fromEntries(
         Object.entries(frame).filter(([, value]) => typeof value !== 'string' || value.length <= 128).slice(0, 12))),
       keyframesLimited: sample.definition!.keyframes.length > 8 || sample.definition!.keyframes.some(frame =>
         Object.keys(frame).length > 12 || Object.values(frame).some(value => typeof value === 'string' && value.length > 128)),
     } })), omittedMotionTracks: Math.max(0, motion.length - 3),
+    ...(motion.length ? { motionClock: {
+      sampleAtMs: 'Elapsed recording time when this sample was observed.',
+      animationTimeMs: 'Position on this animation’s own timeline, or null if unavailable.',
+      nodeLifetime: 'A motion sample does not establish when the DOM node appeared or disappeared.',
+    } } : {}),
     svg: svg.slice(0, 2).map(tree => ({ ...tree, nodes: tree.nodes.slice(0, 12), omittedNodes: Math.max(0, tree.nodes.length - 12) })),
     omittedSvgSubtrees: Math.max(0, svg.length - 2),
     assets: assetRefs(deep, nodeId, recording),
