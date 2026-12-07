@@ -1,5 +1,6 @@
 import { readFile, stat } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
+import { EventType, IncrementalSource, type serializedNodeWithId } from '@rrweb/types';
 import { MAX_RECORDING_BYTES, createExport, getReplaySteps, listDeepEvidence, parseRecording, type Recording, type Selection } from './src/index';
 
 const help = `Usage: bun run context recording.walkthrough.json [options]
@@ -29,8 +30,35 @@ export function capturedSelection(recording: Recording, nodeId: number, at = rec
   if (capture && (!selection || capture.at >= selection.at)) {
     return { at: capture.at, capturedAt: capture.at, element: capture.element, provenance: 'captured', overrides: {} };
   }
-  if (!selection) throw new Error('No captured evidence for that node at or before this time. Use the step index or export a replay selection from the Inspector.');
+  if (!selection) throw new Error(missingEvidence(recording, nodeId, at));
   return selection;
+}
+
+// Says which miss this is: evidence only later, a node that exists only in the replay DOM, or an unknown id.
+export function missingEvidence(recording: Recording, nodeId: number, at: number): string {
+  const captured = new Map<number, number>();
+  const note = (id: number, time: number) => captured.set(id, Math.min(captured.get(id) ?? time, time));
+  for (const { at: time, element, panel } of recording.observations) { note(element.nodeId, time); if (panel) note(panel.element.nodeId, time); }
+  for (const capture of listDeepEvidence(recording)) note(capture.rootNodeId, capture.at);
+  const first = captured.get(nodeId);
+  if (first !== undefined) return `Node ${nodeId} has no captured evidence at or before ${at} ms. Its first captured evidence is at ${first} ms.`;
+  // ponytail: first 10 ids only; the step index lists the rest.
+  const ids = [...captured.keys()].sort((a, b) => a - b);
+  const list = ids.length ? ` Captured nodes: ${ids.slice(0, 10).join(', ')}${ids.length > 10 ? ', …' : ''}.` : ' This recording has no captured node evidence.';
+  return recordedNodeIds(recording).has(nodeId)
+    ? `Node ${nodeId} is in the recorded DOM but has no captured evidence. Its state is only available as a replay reconstruction.${list}`
+    : `Node ${nodeId} is not in this recording.${list}`;
+}
+
+// rrweb node ids from full snapshots and mutation adds.
+function recordedNodeIds(recording: Recording): Set<number> {
+  const ids = new Set<number>();
+  const walk = (node: serializedNodeWithId) => { ids.add(node.id); if ('childNodes' in node) node.childNodes.forEach(walk); };
+  for (const event of recording.events) {
+    if (event.type === EventType.FullSnapshot) walk(event.data.node);
+    else if (event.type === EventType.IncrementalSnapshot && event.data.source === IncrementalSource.Mutation) event.data.adds.forEach(add => walk(add.node));
+  }
+  return ids;
 }
 
 export function deepCapturePage(recording: Recording, offset: number, limit: number) {

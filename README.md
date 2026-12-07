@@ -14,6 +14,15 @@ bun run context examples/close-menu.json --node 4 --at 250 --format css
 
 The first command after install lists one step at **250 ms**. The second exports the selected button's CSS, including `border-radius: 8px`. The example was written by hand and needs no account, browser or API key.
 
+When a node has no captured evidence, the CLI says why. Here node 5 is the label `<span>`. It is in the recorded DOM, but no interaction was observed on it:
+
+```sh
+$ bun run context examples/close-menu.json --node 5
+Walkthrough: Node 5 is in the recorded DOM but has no captured evidence. Its state is only available as a replay reconstruction. Captured nodes: 4.
+```
+
+An earlier `--at` reports the first captured time instead (`Its first captured evidence is at 250 ms.`), and an unknown id reports `Node 99999 is not in this recording.`
+
 ## Make a first contribution
 
 Look at the step label: it says **Click · button**. Now open the example. The button has no visible text but `aria-labelledby` points to the text **Close menu**. Could the inspector show **Click · Close menu** instead? Start in `src/capture.ts`, where labels are first recorded. Add a synthetic DOM case for a referenced label and one for a masked label; do not expose masked text. Existing recordings keep their original evidence.

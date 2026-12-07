@@ -420,11 +420,19 @@ test('local context CLI reads validated recordings and exports captured evidence
     const packet = JSON.parse(await runContext([path, '--node', String(selection.element.nodeId), '--at', '100', '--format', 'json']));
     expect(packet.source).toMatchObject({ at: 100, capturedAt: 100, provenance: 'captured' });
     expect(await runContext([path, '--node', String(selection.element.nodeId), '--instructions-file', instructions, '--target', 'src/Menu.tsx'])).toContain('Read AGENTS.md and preserve our tokens.');
-    await expect(runContext([path, '--node', '99999'])).rejects.toThrow('No captured evidence');
+    await expect(runContext([path, '--node', '99999'])).rejects.toThrow('Node 99999 is not in this recording.');
     await expect(runContext([path, '--at=-1'])).rejects.toThrow('Time');
     await writeFile(path, '{"format":"unexpected"}');
     await expect(runContext([path])).rejects.toThrow('format');
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('CLI says whether a node miss is too early, replay-only or not recorded', async () => {
+  const { runContext } = await import('../context');
+  const example = new URL('../examples/close-menu.json', import.meta.url).pathname;
+  await expect(runContext([example, '--node', '4', '--at', '100'])).rejects.toThrow('Node 4 has no captured evidence at or before 100 ms. Its first captured evidence is at 250 ms.');
+  await expect(runContext([example, '--node', '5'])).rejects.toThrow('Node 5 is in the recorded DOM but has no captured evidence. Its state is only available as a replay reconstruction. Captured nodes: 4.');
+  await expect(runContext([example, '--node', '99999'])).rejects.toThrow('Node 99999 is not in this recording. Captured nodes: 4.');
 });
 
 test('saved remixes validate edits and bind to an unchanged original recording', async () => {
