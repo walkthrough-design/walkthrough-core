@@ -110,7 +110,7 @@ export async function createServer(directory: string) {
     if (paging.view === 'asset') return inspectAsset(root, source, { nodeId, at, assetRef, companionFile, ...paging }, signal);
     let selection;
     try { selection = capturedSelection(source, nodeId, at); }
-    catch { throw new ToolError('NODE_NOT_FOUND', 'No captured evidence for that node at/before this time.', 'Use nodeId and evidenceAt from get_recording_steps.'); }
+    catch (error) { throw new ToolError('NODE_NOT_FOUND', error instanceof Error ? error.message : 'No captured evidence for that node at/before this time.', 'Use nodeId and evidenceAt from get_recording_steps.'); }
     if (paging.view === 'assets' && at !== selection.at) {
       throw new ToolError('ASSET_SELECTION_REQUIRED', 'Use the exact snapshot time for its asset list.',
         `Use nodeId=${selection.element.nodeId} and at=${selection.at}, or start from get_recording_steps.`);

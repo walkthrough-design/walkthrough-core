@@ -98,7 +98,9 @@ test('rejects path traversal, escaped symlinks, invalid files, missing nodes and
   for (const file of ['../outside.json', join(directory, 'outside.json'), 'escape.json']) expect(failure(await call('get_recording_steps', { file })).code).toBe('ACCESS_DENIED');
   expect(failure(await call('get_recording_steps', { file: 'broken.json' })).code).toBe('INVALID_RECORDING');
   expect(failure(await call('get_recording_steps', { file: 'missing.json' })).code).toBe('FILE_NOT_FOUND');
-  expect(failure(await call('inspect_interaction', { file: 'menu.json', nodeId: 99 })).code).toBe('NODE_NOT_FOUND');
+  const missing = failure(await call('inspect_interaction', { file: 'menu.json', nodeId: 99 }));
+  expect(missing.code).toBe('NODE_NOT_FOUND');
+  expect(JSON.stringify(missing)).toContain('Node 99 is not in this recording. Captured nodes: 6.');
   expect(failure(await call('inspect_interaction', { file: 'menu.json', nodeId: 6, at: 1001 })).code).toBe('TIME_OUT_OF_RANGE');
   expect((await call('get_recording_steps', { file: 'menu.json', limit: 101 })).isError).toBe(true);
 });
